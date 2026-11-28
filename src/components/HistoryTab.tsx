@@ -152,7 +152,10 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
                   <Text style={styles.cardDate}>{formatDate(item.date)}</Text>
                   <TouchableOpacity
                     style={styles.deleteBtn}
-                    onPress={() => handleDeleteScan(item.id)}
+                    onPress={(e) => {
+                      e.stopPropagation?.();
+                      handleDeleteScan(item.id);
+                    }}
                   >
                     <Text style={styles.deleteBtnText}>Delete</Text>
                   </TouchableOpacity>

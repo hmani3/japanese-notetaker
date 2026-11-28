@@ -10,7 +10,7 @@ import {
   TouchableWithoutFeedback,
   View,
 } from 'react-native';
-import { ExtractedScanData, KanjiEntry, ScannedCompoundItem } from '../types';
+import { DialogueBlurb, ExtractedScanData, KanjiEntry, ScannedCompoundItem } from '../types';
 import { lookupKanji } from '../services/dictionary';
 import { KanjiDetailModal } from './KanjiDetailModal';
 
@@ -114,7 +114,10 @@ export const ScanSummaryModal: React.FC<ScanSummaryModalProps> = ({
         if (b.countOnPage !== a.countOnPage) return b.countOnPage - a.countOnPage;
         return a.orderIndex - b.orderIndex;
       } else if (compoundSort === 'length') {
-        return b.compound.length - a.compound.length;
+        if (b.compound.length !== a.compound.length) {
+          return b.compound.length - a.compound.length;
+        }
+        return a.orderIndex - b.orderIndex;
       }
       return 0;
     });
@@ -138,6 +141,30 @@ export const ScanSummaryModal: React.FC<ScanSummaryModalProps> = ({
       lastSeen: saved?.lastSeen || new Date().toISOString(),
     });
   };
+
+  const renderBlurbCard = (blurb: DialogueBlurb, idx: number, showDismiss: boolean = false) => (
+    <View style={[styles.blurbCard, showDismiss && { marginBottom: 8 }]}>
+      <View style={styles.blurbHeader}>
+        <Text style={styles.blurbIndexBadge}>
+          {showDismiss ? `Selected Bubble #${idx + 1}` : `Bubble #${idx + 1}`}
+        </Text>
+        {showDismiss ? (
+          <TouchableOpacity onPress={() => setSelectedBlurbIdx(null)} activeOpacity={0.7}>
+            <Text style={styles.dismissBubbleText}>Dismiss</Text>
+          </TouchableOpacity>
+        ) : null}
+      </View>
+      <Text style={styles.blurbJapanese}>{blurb.japanese}</Text>
+      {blurb.reading ? <Text style={styles.blurbReading}>{blurb.reading}</Text> : null}
+      <Text style={styles.blurbTranslation}>{blurb.translation}</Text>
+      {blurb.notes ? (
+        <View style={styles.blurbNotesBox}>
+          <Text style={styles.blurbNotesLabel}>JAPANESE NUANCE & CONTEXT</Text>
+          <Text style={styles.blurbNotesText}>{blurb.notes}</Text>
+        </View>
+      ) : null}
+    </View>
+  );
 
   return (
     <Modal
@@ -414,53 +441,13 @@ export const ScanSummaryModal: React.FC<ScanSummaryModalProps> = ({
                   </Text>
                 </View>
               }
-              renderItem={({ item, index }) => (
-                <View style={styles.blurbCard}>
-                  <View style={styles.blurbHeader}>
-                    <Text style={styles.blurbIndexBadge}>Bubble #{index + 1}</Text>
-                  </View>
-                  <Text style={styles.blurbJapanese}>{item.japanese}</Text>
-                  <Text style={styles.blurbTranslation}>{item.translation}</Text>
-                  {item.notes ? (
-                    <View style={styles.blurbNotesBox}>
-                      <Text style={styles.blurbNotesLabel}>NUANCES & CONTEXT</Text>
-                      <Text style={styles.blurbNotesText}>{item.notes}</Text>
-                    </View>
-                  ) : null}
-                </View>
-              )}
+              renderItem={({ item, index }) => renderBlurbCard(item, index)}
             />
           ) : (
             <View style={styles.scrollList}>
-              {selectedBlurbIdx !== null && scanData.blurbs?.[selectedBlurbIdx] ? (
-                <View style={[styles.blurbCard, { marginBottom: 8 }]}>
-                  <View style={styles.blurbHeader}>
-                    <Text style={styles.blurbIndexBadge}>
-                      Selected Bubble #{selectedBlurbIdx + 1}
-                    </Text>
-                    <TouchableOpacity
-                      onPress={() => setSelectedBlurbIdx(null)}
-                      activeOpacity={0.7}
-                    >
-                      <Text style={styles.dismissBubbleText}>Dismiss</Text>
-                    </TouchableOpacity>
-                  </View>
-                  <Text style={styles.blurbJapanese}>
-                    {scanData.blurbs[selectedBlurbIdx].japanese}
-                  </Text>
-                  <Text style={styles.blurbTranslation}>
-                    {scanData.blurbs[selectedBlurbIdx].translation}
-                  </Text>
-                  {scanData.blurbs[selectedBlurbIdx].notes ? (
-                    <View style={styles.blurbNotesBox}>
-                      <Text style={styles.blurbNotesLabel}>NUANCES & CONTEXT</Text>
-                      <Text style={styles.blurbNotesText}>
-                        {scanData.blurbs[selectedBlurbIdx].notes}
-                      </Text>
-                    </View>
-                  ) : null}
-                </View>
-              ) : null}
+              {selectedBlurbIdx !== null && scanData.blurbs?.[selectedBlurbIdx]
+                ? renderBlurbCard(scanData.blurbs[selectedBlurbIdx], selectedBlurbIdx, true)
+                : null}
 
               <ScrollView
                 style={styles.scrollList}
@@ -716,6 +703,12 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#FFF',
     lineHeight: 22,
+  },
+  blurbReading: {
+    fontSize: 13,
+    color: '#EB8F9B',
+    lineHeight: 19,
+    marginTop: -2,
   },
   blurbTranslation: {
     fontSize: 14,

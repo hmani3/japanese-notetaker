@@ -42,6 +42,8 @@ export interface ScannedCompoundItem {
 export interface DialogueBlurb {
   orderIndex: number;
   japanese: string;
+  /** Full sentence written in hiragana/katakana (all kanji converted to contextual readings) */
+  reading?: string;
   translation: string;
   notes: string;
   /** Normalized bounding box [ymin, xmin, ymax, xmax] on a 0-1000 scale */

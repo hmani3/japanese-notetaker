@@ -371,7 +371,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
                 <Text style={styles.compoundReading}>{item.reading}</Text>
               </View>
               <View style={styles.compoundCenter}>
-                <Text style={styles.compoundMeaning} numberOfLines={2}>
+                <Text style={styles.compoundMeaning}>
                   {item.meaning}
                 </Text>
               </View>

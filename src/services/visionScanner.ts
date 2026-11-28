@@ -4,7 +4,7 @@ import { extractKanji } from './kanjiExtractor';
 
 const API_KEY_STORAGE = '@manga_kanji_gemini_key';
 const DEFAULT_KEY = process.env.EXPO_PUBLIC_GEMINI_API_KEY || '';
-const REQUEST_TIMEOUT_MS = 14000;
+const REQUEST_TIMEOUT_MS = 16000;
 
 export async function getApiKey(): Promise<string> {
   const custom = await AsyncStorage.getItem(API_KEY_STORAGE);
@@ -25,7 +25,7 @@ const SCAN_RESPONSE_SCHEMA = {
     blurbs: {
       type: 'ARRAY',
       description:
-        'All speech bubbles, thought bubbles, and narration boxes in manga reading order (right-to-left, top-to-bottom).',
+        'All speech bubbles, thought bubbles, and narration boxes in exact manga reading order (right-to-left, top-to-bottom).',
       items: {
         type: 'OBJECT',
         properties: {
@@ -33,14 +33,19 @@ const SCAN_RESPONSE_SCHEMA = {
             type: 'STRING',
             description: 'Exact Japanese text transcribed from the bubble (omit tiny furigana).',
           },
+          reading: {
+            type: 'STRING',
+            description:
+              'Complete sentence with EVERY Kanji converted to its contextual hiragana reading (preserve katakana words/punctuation, natural spacing, ZERO kanji, ZERO romaji).',
+          },
           translation: {
             type: 'STRING',
-            description: 'Natural English translation capturing tone.',
+            description: 'Natural, idiomatic English translation matching character tone.',
           },
           notes: {
             type: 'STRING',
             description:
-              'Optional 1 concise sentence ONLY if there is notable Japanese linguistic, literary, or cultural nuance (keigo/register, archaic kanji, idioms, dialects, wordplay, speech style). Return "" if none.',
+              'Natural translator footnote ONLY when there is notable Japanese linguistic, literary, or cultural nuance (archaic kanji, classical/literary phrasing, dialect, register shift, idiom, wordplay, cultural context). Write Japanese terms in hiragana/kanji—NEVER romaji. Return "" for plain lines.',
           },
           box: {
             type: 'ARRAY',
@@ -48,18 +53,19 @@ const SCAN_RESPONSE_SCHEMA = {
             items: { type: 'INTEGER' },
           },
         },
-        required: ['japanese', 'translation', 'notes', 'box'],
+        required: ['japanese', 'reading', 'translation', 'notes', 'box'],
       },
     },
     compounds: {
       type: 'ARRAY',
-      description: 'Kanji words/compounds (jukugo, kanji names, kanji words) in reading order.',
+      description:
+        'Every word containing at least one Kanji from the blurbs, strictly in exact order of appearance.',
       items: {
         type: 'OBJECT',
         properties: {
           compound: { type: 'STRING' },
-          reading: { type: 'STRING', description: 'Hiragana reading.' },
-          meaning: { type: 'STRING', description: 'Short English definition.' },
+          reading: { type: 'STRING', description: 'Contextual reading purely in hiragana.' },
+          meaning: { type: 'STRING', description: 'Concise English definition.' },
         },
         required: ['compound', 'reading', 'meaning'],
       },
@@ -69,13 +75,19 @@ const SCAN_RESPONSE_SCHEMA = {
 };
 
 const SYSTEM_INSTRUCTION =
-  'You are a fast, exact Japanese manga OCR and translation engine. Follow traditional manga reading order strictly: panels top-right to bottom-left; bubbles rightmost to leftmost; vertical columns rightmost to leftmost, top to bottom. Omit tiny furigana and pure kana SFX. Never invent unseen text. For "notes", focus ONLY on Japanese linguistic, literary, or cultural context (register/keigo, archaic kanji/kana, idioms, dialects, allusions, wordplay, pronoun/speech style)—never plot recap or general framing. If there is no specific nuance, return "" for "notes".';
+  'You are an expert Japanese manga OCR engine and literary translator.\n' +
+  '1. READING ORDER (CRITICAL): Read panels strictly top-right -> left across row -> top-to-bottom down the page. Inside each panel, read speech/narration bubbles rightmost -> leftmost. Inside each vertical bubble, read columns rightmost -> leftmost, top -> bottom. Omit furigana ruby text and pure kana SFX.\n' +
+  '2. SENTENCE READINGS: For every blurb, write "reading" as the full sentence converted cleanly into hiragana (keep katakana loanwords and punctuation; natural phrase spacing; NO kanji and NO romaji).\n' +
+  '3. COMPLETE COMPOUNDS COVERAGE: Walk through blurb #1, #2, ... sequentially from first character to last and extract EVERY word containing at least one Kanji—all 2+ kanji jukugo, kanji+okurigana verbs/adjectives, names, and standalone kanji words—without skipping any. Every Kanji in "blurbs" must be represented in "compounds" in exact appearance order.\n' +
+  '4. TRANSLATOR NUANCE NOTES: Write naturally like an editorial translator footnote when there is genuine Japanese literary, cultural, archaic, dialectal, idiomatic, or register nuance (e.g., Kansai dialect, classical grammar, ateji, subtle keigo shift, or literary allusion). Write ALL Japanese examples strictly in hiragana/kanji—NEVER use romaji. Never write stilted phrasing like "Uses X to show..." or plot recaps. If a line is straightforward everyday Japanese, strictly return "".';
 
 const IMAGE_PROMPT =
-  'Extract all dialogue/narration bubbles in exact R->L, top->bottom order into "blurbs" (japanese, translation, optional 1-sentence Japanese linguistic/literary/cultural notes or "", and [ymin, xmin, ymax, xmax] 0-1000 box), and all Kanji words/compounds into "compounds" (compound, hiragana reading, short meaning).';
+  'Read every bubble on this manga page in strict R->L, top->bottom panel order. Return "blurbs" (japanese, full hiragana reading, natural translation, concise literary/cultural notes or "", and [ymin, xmin, ymax, xmax] box) and extract ALL Kanji words/compounds sequentially into "compounds".';
 
 const FILLER_NOTE_REGEX =
   /^(none\.?|n\/a\.?|null|no (special |notable |specific )?(linguistic|literary|cultural )?nuances?( or context)?( provided| needed| here)?\.?|nothing (notable|special)\.?|-|—)$/i;
+
+const KANJI_SEQUENCE_REGEX = /[\u4E00-\u9FAF\u3400-\u4DBF\uF900-\uFAFF]+/;
 
 async function fetchWithTimeout(
   url: string,
@@ -100,6 +112,21 @@ function countOccurrences(haystack: string, needle: string): number {
     pos += needle.length;
   }
   return count;
+}
+
+function findPositionInDialogue(orderedText: string, word: string): number {
+  if (!orderedText || !word) return Number.MAX_SAFE_INTEGER;
+  const exact = orderedText.indexOf(word);
+  if (exact !== -1) return exact;
+
+  // Fallback for lemmatized verbs/adjectives (e.g. 戦う matching 戦った)
+  const kanjiStem = word.match(KANJI_SEQUENCE_REGEX)?.[0];
+  if (kanjiStem) {
+    const stemIdx = orderedText.indexOf(kanjiStem);
+    if (stemIdx !== -1) return stemIdx;
+  }
+
+  return Number.MAX_SAFE_INTEGER;
 }
 
 function parseGeminiScanResponse(jsonText: string): ExtractedScanData {
@@ -127,6 +154,7 @@ function parseGeminiScanResponse(jsonText: string): ExtractedScanData {
   for (const item of rawBlurbs) {
     if (!item) continue;
     const japanese = String(item.japanese || item.text || item.original || '').trim();
+    const reading = String(item.reading || item.hiragana || '').trim();
     const translation = String(item.translation || item.english || '').trim();
     const rawNotes = String(item.notes || item.explanation || item.subtleties || '').trim();
     const notes = FILLER_NOTE_REGEX.test(rawNotes) ? '' : rawNotes;
@@ -143,6 +171,7 @@ function parseGeminiScanResponse(jsonText: string): ExtractedScanData {
       blurbs.push({
         orderIndex: blurbIndex++,
         japanese,
+        ...(reading ? { reading } : {}),
         translation,
         notes,
         ...(box ? { box } : {}),
@@ -168,7 +197,7 @@ function parseGeminiScanResponse(jsonText: string): ExtractedScanData {
 
   for (const item of rawCompounds) {
     const word = String(item.compound || item.word || '').trim();
-    if (!word || !/[\u4E00-\u9FAF\u3400-\u4DBF\uF900-\uFAFF]/.test(word)) {
+    if (!word || !KANJI_SEQUENCE_REGEX.test(word)) {
       continue;
     }
 
@@ -178,8 +207,7 @@ function parseGeminiScanResponse(jsonText: string): ExtractedScanData {
     if (compoundsMap[word]) {
       compoundsMap[word].countOnPage += 1;
     } else {
-      const firstPos = orderedDialogueText ? orderedDialogueText.indexOf(word) : -1;
-      // Only count substring matches for multi-character compounds to avoid matching inside jukugo
+      const firstPos = findPositionInDialogue(orderedDialogueText, word);
       const textCount =
         word.length >= 2 && orderedDialogueText ? countOccurrences(orderedDialogueText, word) : 0;
       compoundsMap[word] = {
@@ -188,7 +216,7 @@ function parseGeminiScanResponse(jsonText: string): ExtractedScanData {
         meaning: meaning || 'No definition',
         countOnPage: textCount > 0 ? textCount : 1,
         orderIndex: modelOrder,
-        firstPos: firstPos !== -1 ? firstPos : Number.MAX_SAFE_INTEGER,
+        firstPos,
         modelIndex: modelOrder++,
       };
     }
@@ -220,10 +248,13 @@ function buildGenerationConfig(model: string) {
     responseSchema: SCAN_RESPONSE_SCHEMA,
   };
 
-  if (model.startsWith('gemini-3.5-flash-lite') || model.startsWith('gemini-3.6-flash')) {
-    config.thinkingConfig = { thinkingLevel: 'MINIMAL' };
-  } else if (model.startsWith('gemini-2.5-flash-lite')) {
-    config.thinkingConfig = { thinkingBudget: 0 };
+  if (
+    model.startsWith('gemini-3.6-flash') ||
+    model.startsWith('gemini-3.8-flash') ||
+    model.startsWith('gemini-3.5-flash-lite')
+  ) {
+    // LOW thinking gives fast (<10s) spatial manga R->L ordering + complete compound reasoning on Free Tier
+    config.thinkingConfig = { thinkingLevel: 'LOW' };
   }
 
   return config;
@@ -291,7 +322,7 @@ async function callGeminiWithFallback(
       }
     } catch (err: any) {
       if (err?.name === 'AbortError') {
-        lastError = new Error('Scan timed out (>14s). Try a closer crop or better lighting.');
+        lastError = new Error('Scan timed out (>16s). Try cropping closer or checking connection.');
       } else {
         lastError = err;
         if (
@@ -311,8 +342,9 @@ export async function scanMangaImage(
   base64Image: string,
   mimeType: string = 'image/jpeg'
 ): Promise<ExtractedScanData> {
+  // Gemini 3.6 Flash (spatial reasoning leader) -> 3.8 Flash -> 3.5 Flash-Lite, all Free Tier supported
   return callGeminiWithFallback(
-    ['gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-2.5-flash-lite'],
+    ['gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'],
     [
       {
         inlineData: {
@@ -333,11 +365,11 @@ export async function scanMangaImage(
 export async function scanMangaText(text: string): Promise<ExtractedScanData> {
   const prompt =
     `Analyze this Japanese manga text in exact reading order:\n"""\n${text}\n"""\n` +
-    'Split into "blurbs" (japanese, translation, optional 1-sentence Japanese linguistic/literary/cultural notes or "", [0,0,0,0] box) and extract Kanji words into "compounds" (compound, hiragana reading, short meaning).';
+    'Return "blurbs" (japanese, full hiragana reading, natural translation, concise literary/cultural notes in hiragana/kanji or "", [0,0,0,0] box) and ALL Kanji words sequentially in "compounds".';
 
   try {
     return await callGeminiWithFallback(
-      ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite'],
+      ['gemini-3.6-flash', 'gemini-3.5-flash-lite'],
       [{ text: prompt }]
     );
   } catch (err: any) {

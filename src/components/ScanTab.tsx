@@ -1,68 +1,73 @@
 import React, { useState } from 'react';
 import {
   ActivityIndicator,
-  Platform,
+  Image,
+  Modal,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
   TouchableOpacity,
   View,
-  ScrollView,
 } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
 import * as Clipboard from 'expo-clipboard';
+import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import { ScanSummaryModal } from './ScanSummaryModal';
 import { recordScanData } from '../services/storage';
 import { scanMangaImage, scanMangaText } from '../services/visionScanner';
 import { ExtractedScanData } from '../types';
 import { showAlert, confirmAction } from '../utils/alerts';
 
-const MAX_WEB_IMAGE_DIM = 1280;
+const MAX_IMAGE_DIM = 1280;
+
+interface PreparedPhoto {
+  uri: string;
+  base64: string;
+  aspectRatio: number;
+}
 
 /**
- * Downscales large mobile camera photos on web via HTML5 canvas
- * so uploads are ~200KB instead of 5-15MB while keeping manga Kanji sharp.
+ * Normalizes EXIF orientation directly onto the physical JPEG bitmap pixels,
+ * optionally rotates by `rotateDeg`, and downscales to 1280px max dimension
+ * across Web, iOS, and Android.
  */
-async function compressBase64OnWeb(
-  rawBase64: string,
-  mimeType: string = 'image/jpeg'
-): Promise<{ base64: string; aspectRatio?: number }> {
-  const base64 = rawBase64.replace(/^data:[^;]+;base64,/, '');
-  if (Platform.OS !== 'web' || typeof document === 'undefined' || typeof Image === 'undefined') {
-    return { base64 };
-  }
-
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      const { width, height } = img;
-      const aspectRatio = width > 0 && height > 0 ? width / height : undefined;
-      if (width <= MAX_WEB_IMAGE_DIM && height <= MAX_WEB_IMAGE_DIM) {
-        resolve({ base64, aspectRatio });
-        return;
-      }
-
-      const scale = MAX_WEB_IMAGE_DIM / Math.max(width, height);
-      const targetW = Math.round(width * scale);
-      const targetH = Math.round(height * scale);
-
-      const canvas = document.createElement('canvas');
-      canvas.width = targetW;
-      canvas.height = targetH;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        resolve({ base64, aspectRatio });
-        return;
-      }
-
-      ctx.drawImage(img, 0, 0, targetW, targetH);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.75);
-      const stripped = dataUrl.split(',')[1];
-      resolve({ base64: stripped || base64, aspectRatio });
-    };
-    img.onerror = () => resolve({ base64 });
-    img.src = `data:${mimeType};base64,${base64}`;
+async function prepareImageForScan(uri: string, rotateDeg: number = 0): Promise<PreparedPhoto> {
+  const ctx = ImageManipulator.manipulate(uri, {
+    maxWidth: MAX_IMAGE_DIM,
+    maxHeight: MAX_IMAGE_DIM,
   });
+  let imageRef: Awaited<ReturnType<typeof ctx.renderAsync>> | null = null;
+  try {
+    if (rotateDeg !== 0) {
+      ctx.rotate(rotateDeg);
+    }
+    imageRef = await ctx.renderAsync();
+    const result = await imageRef.saveAsync({
+      compress: 0.78,
+      format: SaveFormat.JPEG,
+      base64: true,
+    });
+    const cleanBase64 = (result.base64 || '').replace(/^data:[^;]+;base64,/, '');
+    const aspectRatio =
+      result.width > 0 && result.height > 0 ? result.width / result.height : 0.7;
+    return {
+      uri: `data:image/jpeg;base64,${cleanBase64}`,
+      base64: cleanBase64,
+      aspectRatio,
+    };
+  } finally {
+    try {
+      ctx.release?.();
+    } catch {
+      // Safe cleanup guard
+    }
+    try {
+      imageRef?.release?.();
+    } catch {
+      // Safe cleanup guard
+    }
+  }
 }
 
 interface ScanTabProps {
@@ -85,6 +90,8 @@ export const ScanTab: React.FC<ScanTabProps> = ({
   setShowSummary,
 }) => {
   const [directText, setDirectText] = useState('');
+  const [pendingPhoto, setPendingPhoto] = useState<PreparedPhoto | null>(null);
+  const [isAdjustingPhoto, setIsAdjustingPhoto] = useState(false);
 
   const handleExtracted = (data: ExtractedScanData) => {
     if (
@@ -96,23 +103,49 @@ export const ScanTab: React.FC<ScanTabProps> = ({
       return;
     }
     setScanData(data);
-    // Always open summary immediately when scan finishes so it stays open
     setShowSummary(true);
   };
 
-  const handleImageScan = async (
-    base64: string,
-    mimeType?: string,
-    width?: number,
-    height?: number
-  ) => {
+  const handlePhotoPicked = async (assetUri: string) => {
+    setIsAdjustingPhoto(true);
+    try {
+      const prepared = await prepareImageForScan(assetUri, 0);
+      if (!prepared.base64) {
+        showAlert('Image Error', 'Could not read the selected photo.');
+        return;
+      }
+      setPendingPhoto(prepared);
+    } catch (err: any) {
+      showAlert('Image Error', err?.message || 'Could not process photo.');
+    } finally {
+      setIsAdjustingPhoto(false);
+    }
+  };
+
+  const handleRotatePending = async (deg: number) => {
+    if (!pendingPhoto || isAdjustingPhoto || isScanning) return;
+    setIsAdjustingPhoto(true);
+    try {
+      const rotated = await prepareImageForScan(pendingPhoto.uri, deg);
+      if (rotated.base64) {
+        setPendingPhoto(rotated);
+      }
+    } catch (err: any) {
+      showAlert('Rotate Failed', err?.message || 'Could not rotate image.');
+    } finally {
+      setIsAdjustingPhoto(false);
+    }
+  };
+
+  const handleSubmitPendingPhoto = async () => {
+    if (!pendingPhoto || isAdjustingPhoto || isScanning) return;
+    const photo = pendingPhoto;
+    setPendingPhoto(null);
     setIsScanning(true);
     try {
-      const compressed = await compressBase64OnWeb(base64, mimeType || 'image/jpeg');
-      const data = await scanMangaImage(compressed.base64, 'image/jpeg');
-      const fallbackRatio = width && height && height > 0 ? width / height : undefined;
-      data.imageUri = `data:image/jpeg;base64,${compressed.base64}`;
-      data.imageAspectRatio = compressed.aspectRatio ?? fallbackRatio;
+      const data = await scanMangaImage(photo.base64, 'image/jpeg');
+      data.imageUri = photo.uri;
+      data.imageAspectRatio = photo.aspectRatio;
       setIsScanning(false);
       handleExtracted(data);
     } catch (err: any) {
@@ -122,6 +155,7 @@ export const ScanTab: React.FC<ScanTabProps> = ({
   };
 
   const handleTakePhoto = async () => {
+    if (isScanning || isAdjustingPhoto) return;
     const permission = await ImagePicker.requestCameraPermissionsAsync();
     if (!permission.granted) {
       showAlert('Permission Denied', 'Camera permission is required.');
@@ -131,18 +165,18 @@ export const ScanTab: React.FC<ScanTabProps> = ({
     const result = await ImagePicker.launchCameraAsync({
       mediaTypes: ['images'],
       allowsEditing: false,
-      quality: 0.7,
-      exif: false,
-      base64: true,
+      quality: 0.9,
+      exif: true,
+      base64: false,
     });
 
-    if (!result.canceled && result.assets[0]?.base64) {
-      const asset = result.assets[0];
-      await handleImageScan(asset.base64!, asset.mimeType, asset.width, asset.height);
+    if (!result.canceled && result.assets[0]?.uri) {
+      await handlePhotoPicked(result.assets[0].uri);
     }
   };
 
   const handlePickPhoto = async () => {
+    if (isScanning || isAdjustingPhoto) return;
     const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
     if (!permission.granted) {
       showAlert('Permission Denied', 'Photo library permission is required.');
@@ -152,14 +186,13 @@ export const ScanTab: React.FC<ScanTabProps> = ({
     const result = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ['images'],
       allowsEditing: false,
-      quality: 0.7,
-      exif: false,
-      base64: true,
+      quality: 0.9,
+      exif: true,
+      base64: false,
     });
 
-    if (!result.canceled && result.assets[0]?.base64) {
-      const asset = result.assets[0];
-      await handleImageScan(asset.base64!, asset.mimeType, asset.width, asset.height);
+    if (!result.canceled && result.assets[0]?.uri) {
+      await handlePhotoPicked(result.assets[0].uri);
     }
   };
 
@@ -175,9 +208,9 @@ export const ScanTab: React.FC<ScanTabProps> = ({
       const data = await scanMangaText(text);
       setIsScanning(false);
       handleExtracted(data);
-    } catch {
+    } catch (err: any) {
       setIsScanning(false);
-      showAlert('Processing Failed', 'Could not process clipboard text.');
+      showAlert('Processing Failed', err?.message || 'Could not process clipboard text.');
     }
   };
 
@@ -193,9 +226,9 @@ export const ScanTab: React.FC<ScanTabProps> = ({
       setIsScanning(false);
       setDirectText('');
       handleExtracted(data);
-    } catch {
+    } catch (err: any) {
       setIsScanning(false);
-      showAlert('Processing Failed', 'Could not process text.');
+      showAlert('Processing Failed', err?.message || 'Could not process text.');
     }
   };
 
@@ -229,7 +262,7 @@ export const ScanTab: React.FC<ScanTabProps> = ({
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
-      {/* If a previous scan is holding a summary and user closed the modal */}
+      {/* Pending Scan Banner if minimized */}
       {scanData && !isScanning && !showSummary && (
         <View style={styles.heldNoticeBox}>
           <View style={styles.heldNoticeLeft}>
@@ -252,13 +285,18 @@ export const ScanTab: React.FC<ScanTabProps> = ({
       <View style={styles.section}>
         <View style={styles.sectionHeaderRow}>
           <Text style={styles.sectionHeader}>Scan Manga Page</Text>
-          <Text style={styles.sectionHint}>Physical page photo</Text>
+          <Text style={styles.sectionHint}>Auto-orient & rotate preview</Text>
         </View>
         {isScanning ? (
           <View style={styles.loadingBox}>
             <ActivityIndicator size="small" color="#E05666" />
-            <Text style={styles.loadingText}>Reading Kanji & Compounds in manga order...</Text>
-            <Text style={styles.loadingHint}>Feel free to browse other tabs, scan will continue.</Text>
+            <Text style={styles.loadingText}>Reading Kanji, Compounds & Dialogue...</Text>
+            <Text style={styles.loadingHint}>Follows right-to-left manga panel order.</Text>
+          </View>
+        ) : isAdjustingPhoto && !pendingPhoto ? (
+          <View style={styles.loadingBox}>
+            <ActivityIndicator size="small" color="#E05666" />
+            <Text style={styles.loadingText}>Preparing photo preview...</Text>
           </View>
         ) : (
           <View style={styles.buttonRow}>
@@ -306,6 +344,79 @@ export const ScanTab: React.FC<ScanTabProps> = ({
           <Text style={styles.btnPrimaryText}>Catalog from Text</Text>
         </TouchableOpacity>
       </View>
+
+      {/* Pre-Scan Photo Preview & Rotate Sheet */}
+      <Modal
+        visible={pendingPhoto !== null}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setPendingPhoto(null)}
+      >
+        <View style={styles.previewModalRoot}>
+          <View style={styles.previewBackdrop} />
+          <View style={styles.previewSheet}>
+            <View style={styles.previewHeader}>
+              <View>
+                <Text style={styles.previewTitle}>Check Orientation</Text>
+                <Text style={styles.previewSubtitle}>
+                  Ensure text is upright before scanning
+                </Text>
+              </View>
+              <TouchableOpacity
+                style={styles.previewCancelPill}
+                onPress={() => setPendingPhoto(null)}
+                activeOpacity={0.7}
+              >
+                <Text style={styles.previewCancelPillText}>Cancel</Text>
+              </TouchableOpacity>
+            </View>
+
+            <View style={styles.previewCanvasWrap}>
+              {pendingPhoto ? (
+                <Image
+                  source={{ uri: pendingPhoto.uri }}
+                  style={styles.previewImage}
+                  resizeMode="contain"
+                />
+              ) : null}
+              {isAdjustingPhoto ? (
+                <View style={styles.previewSpinOverlay}>
+                  <ActivityIndicator size="large" color="#E05666" />
+                </View>
+              ) : null}
+            </View>
+
+            <View style={styles.rotateBar}>
+              <TouchableOpacity
+                style={[styles.rotateBtn, isAdjustingPhoto && styles.btnDisabled]}
+                onPress={() => handleRotatePending(-90)}
+                disabled={isAdjustingPhoto}
+                activeOpacity={0.75}
+              >
+                <Text style={styles.rotateBtnText}>⟲ Rotate 90° Left</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[styles.rotateBtn, isAdjustingPhoto && styles.btnDisabled]}
+                onPress={() => handleRotatePending(90)}
+                disabled={isAdjustingPhoto}
+                activeOpacity={0.75}
+              >
+                <Text style={styles.rotateBtnText}>⟳ Rotate 90° Right</Text>
+              </TouchableOpacity>
+            </View>
+
+            <TouchableOpacity
+              style={[styles.scanConfirmBtn, isAdjustingPhoto && styles.btnDisabled]}
+              onPress={handleSubmitPendingPhoto}
+              disabled={isAdjustingPhoto}
+              activeOpacity={0.85}
+            >
+              <Text style={styles.scanConfirmBtnText}>Scan Page</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
 
       <ScanSummaryModal
         key={
@@ -460,5 +571,108 @@ const styles = StyleSheet.create({
   loadingHint: {
     color: '#777',
     fontSize: 11,
+  },
+  previewModalRoot: {
+    flex: 1,
+    justifyContent: 'flex-end',
+  },
+  previewBackdrop: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: 'rgba(0,0,0,0.78)',
+  },
+  previewSheet: {
+    backgroundColor: '#16161A',
+    borderTopLeftRadius: 14,
+    borderTopRightRadius: 14,
+    height: '86%',
+    paddingTop: 16,
+    paddingHorizontal: 16,
+    paddingBottom: 24,
+    borderTopWidth: 1,
+    borderColor: '#26262E',
+    gap: 12,
+  },
+  previewHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  previewTitle: {
+    fontSize: 17,
+    fontWeight: 'bold',
+    color: '#FFF',
+  },
+  previewSubtitle: {
+    fontSize: 12,
+    color: '#8A8A9A',
+    marginTop: 2,
+  },
+  previewCancelPill: {
+    backgroundColor: '#26262E',
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+    borderRadius: 6,
+  },
+  previewCancelPillText: {
+    color: '#DDD',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  previewCanvasWrap: {
+    flex: 1,
+    backgroundColor: '#0D0D11',
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#26262E',
+    overflow: 'hidden',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  previewImage: {
+    width: '100%',
+    height: '100%',
+  },
+  previewSpinOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: 'rgba(13, 13, 17, 0.65)',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  rotateBar: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  rotateBtn: {
+    flex: 1,
+    backgroundColor: '#22222A',
+    borderWidth: 1,
+    borderColor: '#32323E',
+    paddingVertical: 11,
+    borderRadius: 6,
+    alignItems: 'center',
+  },
+  rotateBtnText: {
+    color: '#EEE',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  scanConfirmBtn: {
+    backgroundColor: '#E05666',
+    paddingVertical: 13,
+    borderRadius: 6,
+    alignItems: 'center',
+  },
+  scanConfirmBtnText: {
+    color: '#FFF',
+    fontSize: 14,
+    fontWeight: 'bold',
   },
 });
