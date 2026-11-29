@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Image,
   Modal,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -22,39 +23,136 @@ import { showAlert, confirmAction } from '../utils/alerts';
 const MAX_IMAGE_DIM = 1280;
 
 interface PreparedPhoto {
+  /** Normalized 0° image URI (file:// on native or data URL on web) for lossless re-rotation */
+  baseUri: string;
   uri: string;
   base64: string;
   aspectRatio: number;
+  rotationDeg: number;
 }
 
 /**
- * Normalizes EXIF orientation directly onto the physical JPEG bitmap pixels,
- * optionally rotates by `rotateDeg`, and downscales to 1280px max dimension
- * across Web, iOS, and Android.
+ * Single-pass HTML5 canvas resize + rotate on Web (avoids double PNG->JPEG re-encoding
+ * and handles blob:/data: URIs reliably across Safari iOS PWA and Chrome).
  */
-async function prepareImageForScan(uri: string, rotateDeg: number = 0): Promise<PreparedPhoto> {
-  const ctx = ImageManipulator.manipulate(uri, {
+async function prepareImageOnWeb(
+  uri: string,
+  rotateDeg: number
+): Promise<{ uri: string; base64: string; aspectRatio: number }> {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    throw new Error('Browser canvas unavailable.');
+  }
+
+  return new Promise((resolve, reject) => {
+    const img = new window.Image();
+    img.onload = () => {
+      try {
+        const srcW = img.naturalWidth || img.width;
+        const srcH = img.naturalHeight || img.height;
+        if (!srcW || !srcH) {
+          reject(new Error('Image has empty dimensions.'));
+          return;
+        }
+
+        const scale = Math.min(1, MAX_IMAGE_DIM / Math.max(srcW, srcH));
+        const drawW = Math.max(1, Math.round(srcW * scale));
+        const drawH = Math.max(1, Math.round(srcH * scale));
+
+        const normalizedDeg = ((rotateDeg % 360) + 360) % 360;
+        const swapsAxes = normalizedDeg === 90 || normalizedDeg === 270;
+        const outW = swapsAxes ? drawH : drawW;
+        const outH = swapsAxes ? drawW : drawH;
+
+        const canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('Could not initialize image canvas.'));
+          return;
+        }
+
+        ctx.translate(outW / 2, outH / 2);
+        if (normalizedDeg !== 0) {
+          ctx.rotate((normalizedDeg * Math.PI) / 180);
+        }
+        ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+        canvas.width = 0;
+        canvas.height = 0;
+
+        const base64 = (dataUrl.split(',')[1] || '').trim();
+        if (!base64) {
+          reject(new Error('Failed to encode JPEG image.'));
+          return;
+        }
+        resolve({
+          uri: dataUrl,
+          base64,
+          aspectRatio: outW / outH,
+        });
+      } catch (err) {
+        reject(err);
+      }
+    };
+    img.onerror = () => reject(new Error('Could not load selected image.'));
+    img.src = uri;
+  });
+}
+
+/**
+ * Normalizes EXIF orientation directly onto JPEG bitmap pixels, applies `rotateDeg`,
+ * and downscales to 1280px max dimension across Web, iOS, and Android.
+ */
+async function prepareImageForScan(
+  sourceUri: string,
+  rotateDeg: number = 0,
+  existingBaseUri?: string
+): Promise<PreparedPhoto> {
+  const normalizedDeg = ((rotateDeg % 360) + 360) % 360;
+  const inputUri = existingBaseUri || sourceUri;
+
+  if (Platform.OS === 'web') {
+    try {
+      const encoded = await prepareImageOnWeb(inputUri, normalizedDeg);
+      return {
+        baseUri: existingBaseUri || encoded.uri,
+        uri: encoded.uri,
+        base64: encoded.base64,
+        aspectRatio: encoded.aspectRatio,
+        rotationDeg: normalizedDeg,
+      };
+    } catch {
+      // Fall back to expo-image-manipulator below if direct canvas fails
+    }
+  }
+
+  const ctx = ImageManipulator.manipulate(inputUri, {
     maxWidth: MAX_IMAGE_DIM,
     maxHeight: MAX_IMAGE_DIM,
   });
   let imageRef: Awaited<ReturnType<typeof ctx.renderAsync>> | null = null;
   try {
-    if (rotateDeg !== 0) {
-      ctx.rotate(rotateDeg);
+    if (normalizedDeg !== 0) {
+      ctx.rotate(normalizedDeg);
     }
     imageRef = await ctx.renderAsync();
     const result = await imageRef.saveAsync({
-      compress: 0.78,
+      compress: 0.8,
       format: SaveFormat.JPEG,
       base64: true,
     });
     const cleanBase64 = (result.base64 || '').replace(/^data:[^;]+;base64,/, '');
+    const dataUri = `data:image/jpeg;base64,${cleanBase64}`;
     const aspectRatio =
       result.width > 0 && result.height > 0 ? result.width / result.height : 0.7;
     return {
-      uri: `data:image/jpeg;base64,${cleanBase64}`,
+      baseUri: existingBaseUri || (result.uri && Platform.OS !== 'web' ? result.uri : dataUri),
+      uri: dataUri,
       base64: cleanBase64,
       aspectRatio,
+      rotationDeg: normalizedDeg,
     };
   } finally {
     try {
@@ -91,6 +189,7 @@ export const ScanTab: React.FC<ScanTabProps> = ({
 }) => {
   const [directText, setDirectText] = useState('');
   const [pendingPhoto, setPendingPhoto] = useState<PreparedPhoto | null>(null);
+  const [failedPhoto, setFailedPhoto] = useState<PreparedPhoto | null>(null);
   const [isAdjustingPhoto, setIsAdjustingPhoto] = useState(false);
 
   const handleExtracted = (data: ExtractedScanData) => {
@@ -102,12 +201,14 @@ export const ScanTab: React.FC<ScanTabProps> = ({
       showAlert('No Content Found', 'No Kanji, compounds, or dialogue detected on this page.');
       return;
     }
+    setFailedPhoto(null);
     setScanData(data);
     setShowSummary(true);
   };
 
   const handlePhotoPicked = async (assetUri: string) => {
     setIsAdjustingPhoto(true);
+    setFailedPhoto(null);
     try {
       const prepared = await prepareImageForScan(assetUri, 0);
       if (!prepared.base64) {
@@ -126,7 +227,12 @@ export const ScanTab: React.FC<ScanTabProps> = ({
     if (!pendingPhoto || isAdjustingPhoto || isScanning) return;
     setIsAdjustingPhoto(true);
     try {
-      const rotated = await prepareImageForScan(pendingPhoto.uri, deg);
+      const nextDeg = (((pendingPhoto.rotationDeg + deg) % 360) + 360) % 360;
+      const rotated = await prepareImageForScan(
+        pendingPhoto.baseUri,
+        nextDeg,
+        pendingPhoto.baseUri
+      );
       if (rotated.base64) {
         setPendingPhoto(rotated);
       }
@@ -141,6 +247,7 @@ export const ScanTab: React.FC<ScanTabProps> = ({
     if (!pendingPhoto || isAdjustingPhoto || isScanning) return;
     const photo = pendingPhoto;
     setPendingPhoto(null);
+    setFailedPhoto(null);
     setIsScanning(true);
     try {
       const data = await scanMangaImage(photo.base64, 'image/jpeg');
@@ -150,7 +257,8 @@ export const ScanTab: React.FC<ScanTabProps> = ({
       handleExtracted(data);
     } catch (err: any) {
       setIsScanning(false);
-      showAlert('Scan Failed', err.message || 'Error scanning image.');
+      setFailedPhoto(photo);
+      showAlert('Scan Failed', err?.message || 'Error scanning image.');
     }
   };
 
@@ -170,7 +278,7 @@ export const ScanTab: React.FC<ScanTabProps> = ({
       base64: false,
     });
 
-    if (!result.canceled && result.assets[0]?.uri) {
+    if (!result.canceled && result.assets?.[0]?.uri) {
       await handlePhotoPicked(result.assets[0].uri);
     }
   };
@@ -191,7 +299,7 @@ export const ScanTab: React.FC<ScanTabProps> = ({
       base64: false,
     });
 
-    if (!result.canceled && result.assets[0]?.uri) {
+    if (!result.canceled && result.assets?.[0]?.uri) {
       await handlePhotoPicked(result.assets[0].uri);
     }
   };
@@ -277,6 +385,25 @@ export const ScanTab: React.FC<ScanTabProps> = ({
           </View>
           <TouchableOpacity style={styles.heldReviewBtn} onPress={() => setShowSummary(true)}>
             <Text style={styles.heldReviewBtnText}>Review</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
+      {/* Retry Banner if last photo scan failed */}
+      {failedPhoto && !scanData && !isScanning && !pendingPhoto && (
+        <View style={styles.heldNoticeBox}>
+          <View style={styles.heldNoticeLeft}>
+            <Text style={styles.heldNoticeTitle}>Last Photo Not Scanned</Text>
+            <Text style={styles.heldNoticeSubtitle}>
+              Your cropped/rotated photo is preserved — tap Retry.
+            </Text>
+          </View>
+          <TouchableOpacity
+            style={styles.heldReviewBtn}
+            onPress={() => setPendingPhoto(failedPhoto)}
+            activeOpacity={0.8}
+          >
+            <Text style={styles.heldReviewBtnText}>Retry</Text>
           </TouchableOpacity>
         </View>
       )}
@@ -421,7 +548,7 @@ export const ScanTab: React.FC<ScanTabProps> = ({
       <ScanSummaryModal
         key={
           scanData
-            ? `live-${scanData.individual.all.slice(0, 6).join('')}-${scanData.blurbs?.length || 0}`
+            ? `live-${scanData.individual.all.slice(0, 6).join('')}-${scanData.blurbs?.[0]?.japanese.slice(0, 8) || ''}-${scanData.blurbs?.length || 0}`
             : 'live-empty'
         }
         visible={showSummary}
