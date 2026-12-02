@@ -14,13 +14,13 @@ const indexPath = path.join(distDir, 'index.html');
 if (fs.existsSync(indexPath)) {
   let html = fs.readFileSync(indexPath, 'utf8');
 
-  // 1. Ensure viewport-fit=cover so iOS Safari does not letterbox with white margins
+  // 1. Ensure viewport-fit=cover and disable unexpected pinch/double-tap/input auto-zoom on mobile web
   html = html.replace(
-    '<meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no" />',
-    '<meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no, viewport-fit=cover" />'
+    /<meta name="viewport" content="[^"]*"\s*\/?>/i,
+    '<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, shrink-to-fit=no, viewport-fit=cover" />'
   );
 
-  // 2. Inject dark background reset styles to prevent any white margins/overscroll
+  // 2. Inject dark background reset + touch/zoom guard styles
   const darkStyle = `
     <style>
       html, body, #root {
@@ -34,8 +34,20 @@ if (fs.existsSync(indexPath)) {
         min-height: 100dvh;
         overflow: hidden;
         overscroll-behavior: none;
+        touch-action: manipulation;
+        -webkit-text-size-adjust: 100%;
         -webkit-user-select: none;
         user-select: none;
+      }
+      input, textarea, select {
+        font-size: 16px !important;
+        touch-action: manipulation;
+      }
+      #kanji-draw-canvas {
+        touch-action: none !important;
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-touch-callout: none;
       }
       #root {
         display: flex;

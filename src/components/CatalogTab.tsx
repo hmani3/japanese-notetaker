@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
+  Platform,
   StyleSheet,
   Text,
   TextInput,
@@ -9,13 +10,21 @@ import {
 } from 'react-native';
 import { Catalog, CompoundEntry, CompoundsCatalog, KanjiEntry, ScanStats } from '../types';
 import { KanjiCard } from './KanjiCard';
+import { CopyChip } from './CopyChip';
 import { KanjiDetailModal } from './KanjiDetailModal';
 import { DrawKanjiModal } from './DrawKanjiModal';
 import { clearAllData } from '../services/storage';
 import { getAllJishoKanji } from '../services/dictionary';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { confirmAction } from '../utils/alerts';
+import {
+  clearSavedScrollOffset,
+  scheduleRestoreOffset,
+  setSavedScrollOffset,
+} from '../utils/scrollMemory';
 
 interface CatalogTabProps {
+  isActive?: boolean;
   catalog: Catalog;
   compoundsCatalog: CompoundsCatalog;
   stats: ScanStats;
@@ -27,7 +36,151 @@ type CatalogViewMode = 'individual' | 'compounds';
 type KanjiScopeMode = 'catalog' | 'jisho';
 type SortMode = 'frequency' | 'recent' | 'jlpt_or_length' | 'resemblance';
 
+const SCROLL_KEY_CATALOG = 'catalog:kanji:catalog';
+const SCROLL_KEY_JISHO = 'catalog:kanji:jisho';
+const SCROLL_KEY_COMPOUNDS = 'catalog:compounds';
+
+function filterAndSortKanji(
+  source: KanjiEntry[],
+  scope: KanjiScopeMode,
+  searchQuery: string,
+  sortMode: SortMode,
+  resemblanceRankMap: Map<string, number>
+): KanjiEntry[] {
+  let list = [...source];
+
+  if (searchQuery.trim()) {
+    const q = searchQuery.trim().toLowerCase();
+    list = list.filter((item) => {
+      if (item.kanji.includes(q)) return true;
+      if (item.meanings.some((m) => m.toLowerCase().includes(q))) return true;
+      if (item.onyomi.some((o) => o.toLowerCase().includes(q))) return true;
+      if (item.kunyomi.some((k) => k.toLowerCase().includes(q))) return true;
+      return false;
+    });
+  }
+
+  return list.sort((a, b) => {
+    if (sortMode === 'resemblance' && resemblanceRankMap.size > 0) {
+      const rankA = resemblanceRankMap.get(a.kanji) ?? 99999;
+      const rankB = resemblanceRankMap.get(b.kanji) ?? 99999;
+      if (rankA !== rankB) return rankA - rankB;
+      return b.frequency - a.frequency;
+    } else if (sortMode === 'frequency') {
+      if (scope === 'jisho') {
+        const fA = a.jishoFreq ?? 999999;
+        const fB = b.jishoFreq ?? 999999;
+        if (fA !== fB) return fA - fB;
+        return (a.strokeCount ?? 99) - (b.strokeCount ?? 99);
+      }
+      return b.frequency - a.frequency;
+    } else if (sortMode === 'recent') {
+      if (scope === 'jisho') {
+        return (a.strokeCount ?? 99) - (b.strokeCount ?? 99);
+      }
+      return new Date(b.lastSeen).getTime() - new Date(a.lastSeen).getTime();
+    } else if (sortMode === 'jlpt_or_length') {
+      const jlptA = a.jlpt ?? 99;
+      const jlptB = b.jlpt ?? 99;
+      if (jlptA !== jlptB) return jlptA - jlptB;
+      return (a.jishoFreq ?? 999999) - (b.jishoFreq ?? 999999);
+    }
+    return 0;
+  });
+}
+
+interface CatalogKanjiPanelProps {
+  scope: KanjiScopeMode;
+  isPanelActive: boolean;
+  entries: KanjiEntry[];
+  scrollKey: string;
+  searchQuery: string;
+  sortMode: SortMode;
+  resemblanceRankMap: Map<string, number>;
+  copiedKey: string | null;
+  onCopy: (kanji: string, copyId: string) => void;
+  onSelectKanji: (entry: KanjiEntry) => void;
+  onGoToScan: () => void;
+  onClear: () => void;
+}
+
+const CatalogKanjiPanel = React.forwardRef<FlatList<KanjiEntry>, CatalogKanjiPanelProps>(
+  (
+    {
+      scope,
+      isPanelActive,
+      entries,
+      scrollKey,
+      searchQuery,
+      sortMode,
+      resemblanceRankMap,
+      copiedKey,
+      onCopy,
+      onSelectKanji,
+      onGoToScan,
+      onClear,
+    },
+    ref
+  ) => (
+    <View
+      aria-hidden={!isPanelActive}
+      pointerEvents={isPanelActive ? 'auto' : 'none'}
+      style={[styles.listPanel, !isPanelActive && styles.listPanelHidden]}
+    >
+      {entries.length === 0 ? (
+        <View style={styles.emptyContainer}>
+          <Text style={styles.emptyText}>
+            {searchQuery ? 'No matching Kanji.' : 'No Kanji catalogued yet.'}
+          </Text>
+          {!searchQuery && scope === 'catalog' && (
+            <TouchableOpacity style={styles.scanBtn} onPress={onGoToScan}>
+              <Text style={styles.scanBtnText}>Go to Scan</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+      ) : (
+        <FlatList
+          ref={ref}
+          data={entries}
+          keyExtractor={(item) => item.kanji}
+          initialNumToRender={20}
+          maxToRenderPerBatch={20}
+          windowSize={7}
+          scrollEventThrottle={16}
+          onScroll={(e) => setSavedScrollOffset(scrollKey, e.nativeEvent.contentOffset.y)}
+          renderItem={({ item }) => {
+            const rank = resemblanceRankMap.get(item.kanji);
+            const resemblanceRank =
+              sortMode === 'resemblance' && rank !== undefined ? rank + 1 : undefined;
+            const copyId = `${scope}:${item.kanji}`;
+            return (
+              <KanjiCard
+                entry={item}
+                resemblanceRank={resemblanceRank}
+                onPress={() => onSelectKanji(item)}
+                copied={copiedKey === copyId}
+                onCopy={() => onCopy(item.kanji, copyId)}
+              />
+            );
+          }}
+          contentContainerStyle={styles.listContent}
+          showsVerticalScrollIndicator={false}
+          ListFooterComponent={
+            scope === 'catalog' ? (
+              <TouchableOpacity style={styles.clearBtn} onPress={onClear}>
+                <Text style={styles.clearBtnText}>Reset All Data</Text>
+              </TouchableOpacity>
+            ) : undefined
+          }
+        />
+      )}
+    </View>
+  )
+);
+CatalogKanjiPanel.displayName = 'CatalogKanjiPanel';
+
 export const CatalogTab: React.FC<CatalogTabProps> = ({
+  isActive = true,
   catalog,
   compoundsCatalog,
   stats,
@@ -36,23 +189,30 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
 }) => {
   const [viewMode, setViewMode] = useState<CatalogViewMode>('individual');
   const [kanjiScope, setKanjiScope] = useState<KanjiScopeMode>('catalog');
+  const [hasOpenedJisho, setHasOpenedJisho] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [sortMode, setSortMode] = useState<SortMode>('frequency');
   const [selectedKanji, setSelectedKanji] = useState<KanjiEntry | null>(null);
   const [resemblanceOrder, setResemblanceOrder] = useState<string[]>([]);
   const [showDrawModal, setShowDrawModal] = useState(false);
 
+  const { copiedKey, copyText } = useCopyFeedback();
+
+  const catalogListRef = useRef<FlatList<KanjiEntry>>(null);
+  const jishoListRef = useRef<FlatList<KanjiEntry>>(null);
+  const compoundsListRef = useRef<FlatList<CompoundEntry>>(null);
+
   const catalogKanjiList = useMemo(() => Object.keys(catalog), [catalog]);
 
-  // Pre-merge 13,108 Jisho entries with catalog counts only when catalog or scope changes
+  // Pre-merge 13,108 Jisho entries only after the user opens All Jisho at least once
   const mergedJishoList = useMemo(() => {
-    if (kanjiScope !== 'jisho') return [];
+    if (!hasOpenedJisho) return [];
     const allJisho = getAllJishoKanji();
     return allJisho.map((entry) => {
       const inCat = catalog[entry.kanji];
       return inCat ? { ...entry, ...inCat, jishoFreq: entry.jishoFreq } : entry;
     });
-  }, [catalog, kanjiScope]);
+  }, [catalog, hasOpenedJisho]);
 
   const resemblanceRankMap = useMemo(() => {
     const map = new Map<string, number>();
@@ -60,51 +220,33 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
     return map;
   }, [resemblanceOrder]);
 
-  // 1. Filtered & Sorted Individual Kanji (either In Catalog or All Jisho)
-  const kanjiEntries = useMemo(() => {
-    let list: KanjiEntry[] = kanjiScope === 'jisho' ? [...mergedJishoList] : Object.values(catalog);
+  const inCatalogEntries = useMemo(
+    () =>
+      filterAndSortKanji(
+        Object.values(catalog),
+        'catalog',
+        searchQuery,
+        sortMode,
+        resemblanceRankMap
+      ),
+    [catalog, searchQuery, sortMode, resemblanceRankMap]
+  );
 
-    if (searchQuery.trim()) {
-      const q = searchQuery.trim().toLowerCase();
-      list = list.filter((item) => {
-        if (item.kanji.includes(q)) return true;
-        if (item.meanings.some((m) => m.toLowerCase().includes(q))) return true;
-        if (item.onyomi.some((o) => o.toLowerCase().includes(q))) return true;
-        if (item.kunyomi.some((k) => k.toLowerCase().includes(q))) return true;
-        return false;
-      });
-    }
+  const jishoEntries = useMemo(
+    () =>
+      hasOpenedJisho
+        ? filterAndSortKanji(
+            mergedJishoList,
+            'jisho',
+            searchQuery,
+            sortMode,
+            resemblanceRankMap
+          )
+        : [],
+    [hasOpenedJisho, mergedJishoList, searchQuery, sortMode, resemblanceRankMap]
+  );
 
-    return list.sort((a, b) => {
-      if (sortMode === 'resemblance' && resemblanceRankMap.size > 0) {
-        const rankA = resemblanceRankMap.get(a.kanji) ?? 99999;
-        const rankB = resemblanceRankMap.get(b.kanji) ?? 99999;
-        if (rankA !== rankB) return rankA - rankB;
-        return b.frequency - a.frequency;
-      } else if (sortMode === 'frequency') {
-        if (kanjiScope === 'jisho') {
-          const fA = a.jishoFreq ?? 999999;
-          const fB = b.jishoFreq ?? 999999;
-          if (fA !== fB) return fA - fB;
-          return (a.strokeCount ?? 99) - (b.strokeCount ?? 99);
-        }
-        return b.frequency - a.frequency;
-      } else if (sortMode === 'recent') {
-        if (kanjiScope === 'jisho') {
-          return (a.strokeCount ?? 99) - (b.strokeCount ?? 99);
-        }
-        return new Date(b.lastSeen).getTime() - new Date(a.lastSeen).getTime();
-      } else if (sortMode === 'jlpt_or_length') {
-        const jlptA = a.jlpt ?? 99;
-        const jlptB = b.jlpt ?? 99;
-        if (jlptA !== jlptB) return jlptA - jlptB;
-        return (a.jishoFreq ?? 999999) - (b.jishoFreq ?? 999999);
-      }
-      return 0;
-    });
-  }, [catalog, kanjiScope, mergedJishoList, searchQuery, sortMode, resemblanceRankMap]);
-
-  // 2. Filtered & Sorted Compounds
+  // Filtered & Sorted Compounds
   const compoundEntries = useMemo(() => {
     let list = Object.values(compoundsCatalog);
 
@@ -130,6 +272,30 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
     });
   }, [compoundsCatalog, searchQuery, sortMode]);
 
+  useEffect(() => {
+    if (!isActive) return;
+    if (viewMode === 'compounds') {
+      scheduleRestoreOffset(SCROLL_KEY_COMPOUNDS, (offset) => {
+        compoundsListRef.current?.scrollToOffset({ offset, animated: false });
+      });
+    } else if (kanjiScope === 'jisho') {
+      scheduleRestoreOffset(SCROLL_KEY_JISHO, (offset) => {
+        jishoListRef.current?.scrollToOffset({ offset, animated: false });
+      });
+    } else {
+      scheduleRestoreOffset(SCROLL_KEY_CATALOG, (offset) => {
+        catalogListRef.current?.scrollToOffset({ offset, animated: false });
+      });
+    }
+  }, [isActive, viewMode, kanjiScope]);
+
+  const handleSelectScope = (nextScope: KanjiScopeMode) => {
+    if (nextScope === 'jisho' && !hasOpenedJisho) {
+      setHasOpenedJisho(true);
+    }
+    setKanjiScope(nextScope);
+  };
+
   const handleClear = () => {
     confirmAction(
       'Clear Catalog',
@@ -137,6 +303,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
       'Clear All',
       async () => {
         await clearAllData();
+        clearSavedScrollOffset('catalog');
         setResemblanceOrder([]);
         setSearchQuery('');
         setSortMode('frequency');
@@ -181,7 +348,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
         <View style={styles.scopeToggleRow}>
           <TouchableOpacity
             style={[styles.scopeBtn, kanjiScope === 'catalog' && styles.scopeBtnActive]}
-            onPress={() => setKanjiScope('catalog')}
+            onPress={() => handleSelectScope('catalog')}
             activeOpacity={0.7}
           >
             <Text style={[styles.scopeBtnText, kanjiScope === 'catalog' && styles.scopeBtnTextActive]}>
@@ -191,7 +358,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
 
           <TouchableOpacity
             style={[styles.scopeBtn, kanjiScope === 'jisho' && styles.scopeBtnActiveJisho]}
-            onPress={() => setKanjiScope('jisho')}
+            onPress={() => handleSelectScope('jisho')}
             activeOpacity={0.7}
           >
             <Text style={[styles.scopeBtnText, kanjiScope === 'jisho' && styles.scopeBtnTextActive]}>
@@ -304,87 +471,96 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
         </TouchableOpacity>
       </View>
 
-      {/* List Content */}
-      {viewMode === 'individual' ? (
-        kanjiEntries.length === 0 ? (
-          <View style={styles.emptyContainer}>
-            <Text style={styles.emptyText}>
-              {searchQuery ? 'No matching Kanji.' : 'No Kanji catalogued yet.'}
-            </Text>
-            {!searchQuery && kanjiScope === 'catalog' && (
-              <TouchableOpacity style={styles.scanBtn} onPress={onGoToScan}>
-                <Text style={styles.scanBtnText}>Go to Scan</Text>
-              </TouchableOpacity>
-            )}
-          </View>
-        ) : (
-          <FlatList
-            data={kanjiEntries}
-            keyExtractor={(item) => item.kanji}
-            initialNumToRender={20}
-            maxToRenderPerBatch={20}
-            windowSize={7}
-            renderItem={({ item }) => {
-              const rank = resemblanceRankMap.get(item.kanji);
-              const resemblanceRank =
-                sortMode === 'resemblance' && rank !== undefined ? rank + 1 : undefined;
-              return (
-                <KanjiCard
-                  entry={item}
-                  resemblanceRank={resemblanceRank}
-                  onPress={() => setSelectedKanji(item)}
-                />
-              );
-            }}
-            contentContainerStyle={styles.listContent}
-            showsVerticalScrollIndicator={false}
-            ListFooterComponent={
-              kanjiScope === 'catalog' ? (
+      {/* Persistent Layered Lists: Kanji (In Catalog), All Jisho, and Compounds */}
+      <View style={styles.listStage}>
+        <CatalogKanjiPanel
+          ref={catalogListRef}
+          scope="catalog"
+          isPanelActive={viewMode === 'individual' && kanjiScope === 'catalog'}
+          entries={inCatalogEntries}
+          scrollKey={SCROLL_KEY_CATALOG}
+          searchQuery={searchQuery}
+          sortMode={sortMode}
+          resemblanceRankMap={resemblanceRankMap}
+          copiedKey={copiedKey}
+          onCopy={(kanji, copyId) => void copyText(kanji, copyId)}
+          onSelectKanji={setSelectedKanji}
+          onGoToScan={onGoToScan}
+          onClear={handleClear}
+        />
+        {hasOpenedJisho ? (
+          <CatalogKanjiPanel
+            ref={jishoListRef}
+            scope="jisho"
+            isPanelActive={viewMode === 'individual' && kanjiScope === 'jisho'}
+            entries={jishoEntries}
+            scrollKey={SCROLL_KEY_JISHO}
+            searchQuery={searchQuery}
+            sortMode={sortMode}
+            resemblanceRankMap={resemblanceRankMap}
+            copiedKey={copiedKey}
+            onCopy={(kanji, copyId) => void copyText(kanji, copyId)}
+            onSelectKanji={setSelectedKanji}
+            onGoToScan={onGoToScan}
+            onClear={handleClear}
+          />
+        ) : null}
+
+        <View
+          aria-hidden={viewMode !== 'compounds'}
+          pointerEvents={viewMode === 'compounds' ? 'auto' : 'none'}
+          style={[styles.listPanel, viewMode !== 'compounds' && styles.listPanelHidden]}
+        >
+          {compoundEntries.length === 0 ? (
+            <View style={styles.emptyContainer}>
+              <Text style={styles.emptyText}>
+                {searchQuery ? 'No matching Compounds.' : 'No Compounds catalogued yet.'}
+              </Text>
+              {!searchQuery && (
+                <TouchableOpacity style={styles.scanBtn} onPress={onGoToScan}>
+                  <Text style={styles.scanBtnText}>Go to Scan</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          ) : (
+            <FlatList
+              ref={compoundsListRef}
+              data={compoundEntries}
+              keyExtractor={(item) => item.compound}
+              contentContainerStyle={styles.listContent}
+              showsVerticalScrollIndicator={false}
+              scrollEventThrottle={16}
+              onScroll={(e) =>
+                setSavedScrollOffset(SCROLL_KEY_COMPOUNDS, e.nativeEvent.contentOffset.y)
+              }
+              renderItem={({ item }: { item: CompoundEntry }) => {
+                const copyId = `compound:${item.compound}`;
+                return (
+                  <View style={styles.compoundCard}>
+                    <View style={styles.compoundLeft}>
+                      <Text style={styles.compoundWord}>{item.compound}</Text>
+                      <Text style={styles.compoundReading}>{item.reading}</Text>
+                    </View>
+                    <View style={styles.compoundCenter}>
+                      <Text style={styles.compoundMeaning}>{item.meaning}</Text>
+                    </View>
+                    <Text style={styles.compoundCount}>{item.frequency}×</Text>
+                    <CopyChip
+                      copied={copiedKey === copyId}
+                      onPress={() => void copyText(item.compound, copyId)}
+                    />
+                  </View>
+                );
+              }}
+              ListFooterComponent={
                 <TouchableOpacity style={styles.clearBtn} onPress={handleClear}>
                   <Text style={styles.clearBtnText}>Reset All Data</Text>
                 </TouchableOpacity>
-              ) : undefined
-            }
-          />
-        )
-      ) : compoundEntries.length === 0 ? (
-        <View style={styles.emptyContainer}>
-          <Text style={styles.emptyText}>
-            {searchQuery ? 'No matching Compounds.' : 'No Compounds catalogued yet.'}
-          </Text>
-          {!searchQuery && (
-            <TouchableOpacity style={styles.scanBtn} onPress={onGoToScan}>
-              <Text style={styles.scanBtnText}>Go to Scan</Text>
-            </TouchableOpacity>
+              }
+            />
           )}
         </View>
-      ) : (
-        <FlatList
-          data={compoundEntries}
-          keyExtractor={(item) => item.compound}
-          contentContainerStyle={styles.listContent}
-          showsVerticalScrollIndicator={false}
-          renderItem={({ item }: { item: CompoundEntry }) => (
-            <View style={styles.compoundCard}>
-              <View style={styles.compoundLeft}>
-                <Text style={styles.compoundWord}>{item.compound}</Text>
-                <Text style={styles.compoundReading}>{item.reading}</Text>
-              </View>
-              <View style={styles.compoundCenter}>
-                <Text style={styles.compoundMeaning}>
-                  {item.meaning}
-                </Text>
-              </View>
-              <Text style={styles.compoundCount}>{item.frequency}×</Text>
-            </View>
-          )}
-          ListFooterComponent={
-            <TouchableOpacity style={styles.clearBtn} onPress={handleClear}>
-              <Text style={styles.clearBtnText}>Reset All Data</Text>
-            </TouchableOpacity>
-          }
-        />
-      )}
+      </View>
 
       {/* Detail Modal */}
       <KanjiDetailModal
@@ -502,7 +678,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 8,
     color: '#FFF',
-    fontSize: 13,
+    fontSize: 16,
     borderWidth: 1,
     borderColor: '#26262C',
   },
@@ -588,6 +764,26 @@ const styles = StyleSheet.create({
   },
   sortBtnTextActive: {
     color: '#FFF',
+  },
+  listStage: {
+    flex: 1,
+    position: 'relative',
+    overflow: 'hidden',
+  },
+  listPanel: {
+    flex: 1,
+    zIndex: 1,
+    backgroundColor: '#111113',
+  },
+  listPanelHidden: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    opacity: 0,
+    zIndex: -1,
+    ...(Platform.OS === 'web' ? ({ visibility: 'hidden' } as any) : null),
   },
   listContent: {
     paddingBottom: 20,

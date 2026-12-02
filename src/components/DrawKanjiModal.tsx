@@ -1,10 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { ComponentRef, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Dimensions,
   Modal,
   PanResponder,
   PanResponderInstance,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -14,6 +15,9 @@ import {
 } from 'react-native';
 import Svg, { Line, Path } from 'react-native-svg';
 import { recognizeKanjiDrawing, Stroke } from '../services/handwritingRecognizer';
+import { scheduleRestoreOffset, setSavedScrollOffset } from '../utils/scrollMemory';
+
+const DRAW_CANDIDATES_SCROLL_KEY = 'draw-kanji:candidates-x';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const CANVAS_SIZE = Math.min(SCREEN_WIDTH - 64, 260);
@@ -42,6 +46,15 @@ export const DrawKanjiModal: React.FC<DrawKanjiModalProps> = ({
 
   const strokesRef = useRef<Stroke[]>([]);
   const currentStrokeRef = useRef<Stroke>([]);
+  const candidatesScrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+
+  useEffect(() => {
+    if (visible && candidates.length > 0) {
+      scheduleRestoreOffset(DRAW_CANDIDATES_SCROLL_KEY, (x) => {
+        candidatesScrollRef.current?.scrollTo({ x, animated: false });
+      });
+    }
+  }, [visible, candidates.length]);
 
   const runRecognition = async (currentStrokes: Stroke[]) => {
     if (currentStrokes.length === 0) {
@@ -96,6 +109,7 @@ export const DrawKanjiModal: React.FC<DrawKanjiModalProps> = ({
     setStrokes([]);
     setCurrentStroke([]);
     setCandidates([]);
+    setSavedScrollOffset(DRAW_CANDIDATES_SCROLL_KEY, 0);
   };
 
   const handleUndo = () => {
@@ -128,7 +142,12 @@ export const DrawKanjiModal: React.FC<DrawKanjiModalProps> = ({
           <View style={styles.backdropOverlay} />
         </TouchableWithoutFeedback>
 
-        <View style={styles.sheet}>
+        <View
+          style={[
+            styles.sheet,
+            Platform.OS === 'web' ? ({ touchAction: 'manipulation' } as any) : null,
+          ]}
+        >
           {/* Header - Fixed Height */}
           <View style={styles.header}>
             <View>
@@ -143,8 +162,20 @@ export const DrawKanjiModal: React.FC<DrawKanjiModalProps> = ({
           {/* Canvas Box - Fixed Position & Size */}
           <View style={styles.canvasWrapper}>
             <View
+              nativeID="kanji-draw-canvas"
               {...(panResponder?.panHandlers || {})}
-              style={[styles.canvasBox, { width: CANVAS_SIZE, height: CANVAS_SIZE }]}
+              style={[
+                styles.canvasBox,
+                { width: CANVAS_SIZE, height: CANVAS_SIZE },
+                Platform.OS === 'web'
+                  ? ({
+                      touchAction: 'none',
+                      WebkitUserSelect: 'none',
+                      userSelect: 'none',
+                      WebkitTouchCallout: 'none',
+                    } as any)
+                  : null,
+              ]}
             >
               <Svg
                 pointerEvents="none"
@@ -251,10 +282,15 @@ export const DrawKanjiModal: React.FC<DrawKanjiModalProps> = ({
             {/* Horizontally scrollable candidates or placeholder */}
             {candidates.length > 0 ? (
               <ScrollView
+                ref={candidatesScrollRef}
                 horizontal
                 showsHorizontalScrollIndicator={false}
                 contentContainerStyle={styles.candidatesScroll}
                 style={styles.candidatesScrollContainer}
+                scrollEventThrottle={16}
+                onScroll={(e) =>
+                  setSavedScrollOffset(DRAW_CANDIDATES_SCROLL_KEY, e.nativeEvent.contentOffset.x)
+                }
               >
                 {candidates.map((char) => {
                   const isInCatalog = catalogKanjiSet.has(char);

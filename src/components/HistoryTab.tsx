@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
   StyleSheet,
@@ -10,8 +10,12 @@ import { ExtractedScanData, ScanHistoryRecord } from '../types';
 import { deleteHistoryRecord, saveHistory } from '../services/storage';
 import { ScanSummaryModal } from './ScanSummaryModal';
 import { confirmAction } from '../utils/alerts';
+import { scheduleRestoreOffset, setSavedScrollOffset } from '../utils/scrollMemory';
+
+const HISTORY_SCROLL_KEY = 'history:list';
 
 interface HistoryTabProps {
+  isActive?: boolean;
   history: ScanHistoryRecord[];
   onRefresh: () => void;
   onGoToScan: () => void;
@@ -20,12 +24,22 @@ interface HistoryTabProps {
 type HistorySort = 'newest' | 'oldest' | 'most_kanji';
 
 export const HistoryTab: React.FC<HistoryTabProps> = ({
+  isActive = true,
   history,
   onRefresh,
   onGoToScan,
 }) => {
   const [sortMode, setSortMode] = useState<HistorySort>('newest');
   const [selectedScan, setSelectedScan] = useState<ScanHistoryRecord | null>(null);
+  const listRef = useRef<FlatList<ScanHistoryRecord>>(null);
+
+  useEffect(() => {
+    if (isActive && history.length > 0) {
+      scheduleRestoreOffset(HISTORY_SCROLL_KEY, (offset) => {
+        listRef.current?.scrollToOffset({ offset, animated: false });
+      });
+    }
+  }, [isActive, history.length]);
 
   const sortedHistory = useMemo(() => {
     const list = [...history];
@@ -131,10 +145,15 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
         </View>
       ) : (
         <FlatList
+          ref={listRef}
           data={sortedHistory}
           keyExtractor={(item) => item.id}
           showsVerticalScrollIndicator={false}
           contentContainerStyle={styles.listContent}
+          scrollEventThrottle={16}
+          onScroll={(e) =>
+            setSavedScrollOffset(HISTORY_SCROLL_KEY, e.nativeEvent.contentOffset.y)
+          }
           renderItem={({ item }) => {
             const previewKanji = item.uniqueKanji.slice(0, 8).join(' ');
             const previewCompounds = item.compounds
@@ -194,6 +213,7 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
       {/* Full-featured Scan Details Modal (retains all Kanji meanings, readings, JLPT, Compounds & Translation) */}
       <ScanSummaryModal
         key={selectedScan?.id || 'history-empty'}
+        persistKey={selectedScan ? `history:${selectedScan.id}` : undefined}
         visible={selectedScan !== null}
         scanData={selectedScanData}
         onCancel={() => setSelectedScan(null)}

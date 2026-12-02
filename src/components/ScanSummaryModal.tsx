@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { ComponentRef, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
   Image,
   Modal,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -13,6 +14,9 @@ import {
 import { DialogueBlurb, ExtractedScanData, KanjiEntry, ScannedCompoundItem } from '../types';
 import { lookupKanji } from '../services/dictionary';
 import { KanjiDetailModal } from './KanjiDetailModal';
+import { CopyChip } from './CopyChip';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
+import { scheduleRestoreOffset, setSavedScrollOffset } from '../utils/scrollMemory';
 
 interface ScanSummaryModalProps {
   visible: boolean;
@@ -24,9 +28,11 @@ interface ScanSummaryModalProps {
   subtitlePrefix?: string;
   onDelete?: () => void;
   kanjiDetailsMap?: Record<string, KanjiEntry>;
+  persistKey?: string;
 }
 
 type ViewMode = 'individual' | 'compounds' | 'blurbs' | 'page';
+const persistedViewModes = new Map<string, ViewMode>();
 type KanjiSortMode = 'order' | 'frequency' | 'difficulty';
 type CompoundSortMode = 'order' | 'frequency' | 'length';
 
@@ -53,16 +59,58 @@ export const ScanSummaryModal: React.FC<ScanSummaryModalProps> = ({
   subtitlePrefix,
   onDelete,
   kanjiDetailsMap,
+  persistKey,
 }) => {
-  const [viewMode, setViewMode] = useState<ViewMode>('individual');
+  const effectivePersistKey = persistKey || (isHistory ? 'history:active' : 'live:active');
+  const [viewMode, setViewMode] = useState<ViewMode>(
+    () => persistedViewModes.get(effectivePersistKey) || 'individual'
+  );
   const [kanjiSort, setKanjiSort] = useState<KanjiSortMode>('order');
   const [compoundSort, setCompoundSort] = useState<CompoundSortMode>('order');
   const [detailEntry, setDetailEntry] = useState<KanjiEntry | null>(null);
   const [showOverlay, setShowOverlay] = useState(true);
   const [selectedBlurbIdx, setSelectedBlurbIdx] = useState<number | null>(null);
 
+  const { copiedKey, copyText } = useCopyFeedback();
+
+  const modeBarScrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const kanjiListRef = useRef<FlatList<ScannedKanjiItem>>(null);
+  const compoundListRef = useRef<FlatList<ScannedCompoundItem>>(null);
+  const blurbsListRef = useRef<FlatList<DialogueBlurb>>(null);
+  const pageScrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+
   const effectiveViewMode: ViewMode =
     viewMode === 'page' && !scanData?.imageUri ? 'individual' : viewMode;
+
+  const handleSelectViewMode = (mode: ViewMode) => {
+    persistedViewModes.set(effectivePersistKey, mode);
+    setViewMode(mode);
+  };
+
+  useEffect(() => {
+    if (!visible || !scanData) return;
+    scheduleRestoreOffset(`${effectivePersistKey}:modebar`, (x) => {
+      modeBarScrollRef.current?.scrollTo({ x, animated: false });
+    });
+
+    if (effectiveViewMode === 'individual') {
+      scheduleRestoreOffset(`${effectivePersistKey}:individual`, (offset) => {
+        kanjiListRef.current?.scrollToOffset({ offset, animated: false });
+      });
+    } else if (effectiveViewMode === 'compounds') {
+      scheduleRestoreOffset(`${effectivePersistKey}:compounds`, (offset) => {
+        compoundListRef.current?.scrollToOffset({ offset, animated: false });
+      });
+    } else if (effectiveViewMode === 'blurbs') {
+      scheduleRestoreOffset(`${effectivePersistKey}:blurbs`, (offset) => {
+        blurbsListRef.current?.scrollToOffset({ offset, animated: false });
+      });
+    } else if (effectiveViewMode === 'page') {
+      scheduleRestoreOffset(`${effectivePersistKey}:page`, (y) => {
+        pageScrollRef.current?.scrollTo({ y, animated: false });
+      });
+    }
+  }, [visible, scanData, effectiveViewMode, effectivePersistKey]);
 
   // 1. Processed Individual Kanji List
   const kanjiItems = useMemo(() => {
@@ -197,13 +245,18 @@ export const ScanSummaryModal: React.FC<ScanSummaryModalProps> = ({
           {/* Mode Toggle: Dynamically sized tabs that fit neatly without wrapping */}
           <View style={styles.viewModeToggle}>
             <ScrollView
+              ref={modeBarScrollRef}
               horizontal
               showsHorizontalScrollIndicator={false}
               contentContainerStyle={styles.viewModeToggleContent}
+              scrollEventThrottle={16}
+              onScroll={(e) =>
+                setSavedScrollOffset(`${effectivePersistKey}:modebar`, e.nativeEvent.contentOffset.x)
+              }
             >
               <TouchableOpacity
                 style={[styles.modeBtn, effectiveViewMode === 'individual' && styles.modeBtnActive]}
-                onPress={() => setViewMode('individual')}
+                onPress={() => handleSelectViewMode('individual')}
                 activeOpacity={0.7}
               >
                 <Text
@@ -219,7 +272,7 @@ export const ScanSummaryModal: React.FC<ScanSummaryModalProps> = ({
 
               <TouchableOpacity
                 style={[styles.modeBtn, effectiveViewMode === 'compounds' && styles.modeBtnActive]}
-                onPress={() => setViewMode('compounds')}
+                onPress={() => handleSelectViewMode('compounds')}
                 activeOpacity={0.7}
               >
                 <Text
@@ -235,7 +288,7 @@ export const ScanSummaryModal: React.FC<ScanSummaryModalProps> = ({
 
               <TouchableOpacity
                 style={[styles.modeBtn, effectiveViewMode === 'blurbs' && styles.modeBtnActive]}
-                onPress={() => setViewMode('blurbs')}
+                onPress={() => handleSelectViewMode('blurbs')}
                 activeOpacity={0.7}
               >
                 <Text
@@ -252,7 +305,7 @@ export const ScanSummaryModal: React.FC<ScanSummaryModalProps> = ({
               {scanData.imageUri ? (
                 <TouchableOpacity
                   style={[styles.modeBtn, effectiveViewMode === 'page' && styles.modeBtnActive]}
-                  onPress={() => setViewMode('page')}
+                  onPress={() => handleSelectViewMode('page')}
                   activeOpacity={0.7}
                 >
                   <Text
@@ -361,98 +414,175 @@ export const ScanSummaryModal: React.FC<ScanSummaryModalProps> = ({
             </View>
           )}
 
-          {/* Fully Scrollable List with flex: 1 */}
-          {effectiveViewMode === 'individual' ? (
-            <FlatList
-              style={styles.scrollList}
-              data={kanjiItems}
-              keyExtractor={(item) => item.kanji}
-              showsVerticalScrollIndicator={true}
-              contentContainerStyle={styles.listContent}
-              renderItem={({ item }) => {
-                const meaningPreview = item.meanings.slice(0, 2).join(', ');
-                const readingsPreview = [
-                  ...(item.onyomi.slice(0, 1) || []),
-                  ...(item.kunyomi.slice(0, 1) || []),
-                ].join(' / ');
+          {/* Persistent Layered Scrollable Views */}
+          <View style={styles.listStage}>
+            <View
+              aria-hidden={effectiveViewMode !== 'individual'}
+              pointerEvents={effectiveViewMode === 'individual' ? 'auto' : 'none'}
+              style={[
+                styles.listPanel,
+                effectiveViewMode !== 'individual' && styles.listPanelHidden,
+              ]}
+            >
+              <FlatList
+                ref={kanjiListRef}
+                style={styles.scrollList}
+                data={kanjiItems}
+                keyExtractor={(item) => item.kanji}
+                showsVerticalScrollIndicator={true}
+                contentContainerStyle={styles.listContent}
+                scrollEventThrottle={16}
+                onScroll={(e) =>
+                  setSavedScrollOffset(
+                    `${effectivePersistKey}:individual`,
+                    e.nativeEvent.contentOffset.y
+                  )
+                }
+                renderItem={({ item }) => {
+                  const meaningPreview = item.meanings.slice(0, 2).join(', ');
+                  const readingsPreview = [
+                    ...(item.onyomi.slice(0, 1) || []),
+                    ...(item.kunyomi.slice(0, 1) || []),
+                  ].join(' / ');
+                  const copyId = `kanji:${item.kanji}`;
 
-                return (
-                  <TouchableOpacity
-                    style={styles.row}
-                    onPress={() => handleOpenDetail(item)}
-                    activeOpacity={0.7}
-                  >
-                    <Text style={styles.kanjiChar}>{item.kanji}</Text>
-                    <View style={styles.infoCol}>
-                      <Text style={styles.meaningText} numberOfLines={1}>
-                        {meaningPreview || 'No definition'}
-                      </Text>
-                      <Text style={styles.readingText} numberOfLines={1}>
-                        {readingsPreview || '—'}
-                      </Text>
+                  return (
+                    <TouchableOpacity
+                      style={styles.row}
+                      onPress={() => handleOpenDetail(item)}
+                      onLongPress={() => void copyText(item.kanji, copyId)}
+                      activeOpacity={0.7}
+                    >
+                      <Text style={styles.kanjiChar}>{item.kanji}</Text>
+                      <View style={styles.infoCol}>
+                        <Text style={styles.meaningText} numberOfLines={1}>
+                          {meaningPreview || 'No definition'}
+                        </Text>
+                        <Text style={styles.readingText} numberOfLines={1}>
+                          {readingsPreview || '—'}
+                        </Text>
+                      </View>
+                      <View style={styles.metaCol}>
+                        <Text style={styles.countText}>{item.countOnPage}×</Text>
+                        {item.jlpt !== null ? (
+                          <Text style={styles.tagText}>N{item.jlpt}</Text>
+                        ) : item.strokeCount !== null ? (
+                          <Text style={styles.tagText}>{item.strokeCount}s</Text>
+                        ) : null}
+                      </View>
+                      <CopyChip
+                        copied={copiedKey === copyId}
+                        onPress={() => void copyText(item.kanji, copyId)}
+                      />
+                    </TouchableOpacity>
+                  );
+                }}
+              />
+            </View>
+
+            <View
+              aria-hidden={effectiveViewMode !== 'compounds'}
+              pointerEvents={effectiveViewMode === 'compounds' ? 'auto' : 'none'}
+              style={[
+                styles.listPanel,
+                effectiveViewMode !== 'compounds' && styles.listPanelHidden,
+              ]}
+            >
+              <FlatList
+                ref={compoundListRef}
+                style={styles.scrollList}
+                data={compoundItems}
+                keyExtractor={(item) => item.compound}
+                showsVerticalScrollIndicator={true}
+                contentContainerStyle={styles.listContent}
+                scrollEventThrottle={16}
+                onScroll={(e) =>
+                  setSavedScrollOffset(
+                    `${effectivePersistKey}:compounds`,
+                    e.nativeEvent.contentOffset.y
+                  )
+                }
+                renderItem={({ item }) => {
+                  const copyId = `compound:${item.compound}`;
+                  return (
+                    <View style={styles.row}>
+                      <View style={styles.compoundLeft}>
+                        <Text style={styles.compoundWord}>{item.compound}</Text>
+                        <Text style={styles.compoundReading}>{item.reading}</Text>
+                      </View>
+                      <View style={styles.compoundCenter}>
+                        <Text style={styles.meaningText}>{item.meaning}</Text>
+                      </View>
+                      <View style={styles.metaCol}>
+                        <Text style={styles.countText}>{item.countOnPage}×</Text>
+                      </View>
+                      <CopyChip
+                        copied={copiedKey === copyId}
+                        onPress={() => void copyText(item.compound, copyId)}
+                      />
                     </View>
-                    <View style={styles.metaCol}>
-                      <Text style={styles.countText}>{item.countOnPage}×</Text>
-                      {item.jlpt !== null ? (
-                        <Text style={styles.tagText}>N{item.jlpt}</Text>
-                      ) : item.strokeCount !== null ? (
-                        <Text style={styles.tagText}>{item.strokeCount}s</Text>
-                      ) : null}
-                    </View>
-                  </TouchableOpacity>
-                );
-              }}
-            />
-          ) : effectiveViewMode === 'compounds' ? (
-            <FlatList
-              style={styles.scrollList}
-              data={compoundItems}
-              keyExtractor={(item) => item.compound}
-              showsVerticalScrollIndicator={true}
-              contentContainerStyle={styles.listContent}
-              renderItem={({ item }) => (
-                <View style={styles.row}>
-                  <View style={styles.compoundLeft}>
-                    <Text style={styles.compoundWord}>{item.compound}</Text>
-                    <Text style={styles.compoundReading}>{item.reading}</Text>
-                  </View>
-                  <View style={styles.compoundCenter}>
-                    <Text style={styles.meaningText}>
-                      {item.meaning}
+                  );
+                }}
+              />
+            </View>
+
+            <View
+              aria-hidden={effectiveViewMode !== 'blurbs'}
+              pointerEvents={effectiveViewMode === 'blurbs' ? 'auto' : 'none'}
+              style={[
+                styles.listPanel,
+                effectiveViewMode !== 'blurbs' && styles.listPanelHidden,
+              ]}
+            >
+              <FlatList
+                ref={blurbsListRef}
+                style={styles.scrollList}
+                data={scanData.blurbs || []}
+                keyExtractor={(item, index) => `blurb-${item.orderIndex ?? index}`}
+                showsVerticalScrollIndicator={true}
+                contentContainerStyle={styles.listContent}
+                scrollEventThrottle={16}
+                onScroll={(e) =>
+                  setSavedScrollOffset(
+                    `${effectivePersistKey}:blurbs`,
+                    e.nativeEvent.contentOffset.y
+                  )
+                }
+                ListEmptyComponent={
+                  <View style={styles.emptyBlurbs}>
+                    <Text style={styles.emptyBlurbsText}>
+                      No speech bubbles or dialogue detected on this page.
                     </Text>
                   </View>
-                  <View style={styles.metaCol}>
-                    <Text style={styles.countText}>{item.countOnPage}×</Text>
-                  </View>
-                </View>
-              )}
-            />
-          ) : effectiveViewMode === 'blurbs' ? (
-            <FlatList
-              style={styles.scrollList}
-              data={scanData.blurbs || []}
-              keyExtractor={(item, index) => `blurb-${item.orderIndex ?? index}`}
-              showsVerticalScrollIndicator={true}
-              contentContainerStyle={styles.listContent}
-              ListEmptyComponent={
-                <View style={styles.emptyBlurbs}>
-                  <Text style={styles.emptyBlurbsText}>
-                    No speech bubbles or dialogue detected on this page.
-                  </Text>
-                </View>
-              }
-              renderItem={({ item, index }) => renderBlurbCard(item, index)}
-            />
-          ) : (
-            <View style={styles.scrollList}>
+                }
+                renderItem={({ item, index }) => renderBlurbCard(item, index)}
+              />
+            </View>
+
+            <View
+              aria-hidden={effectiveViewMode !== 'page'}
+              pointerEvents={effectiveViewMode === 'page' ? 'auto' : 'none'}
+              style={[
+                styles.listPanel,
+                effectiveViewMode !== 'page' && styles.listPanelHidden,
+              ]}
+            >
               {selectedBlurbIdx !== null && scanData.blurbs?.[selectedBlurbIdx]
                 ? renderBlurbCard(scanData.blurbs[selectedBlurbIdx], selectedBlurbIdx, true)
                 : null}
 
               <ScrollView
+                ref={pageScrollRef}
                 style={styles.scrollList}
                 contentContainerStyle={styles.listContent}
                 showsVerticalScrollIndicator={true}
+                scrollEventThrottle={16}
+                onScroll={(e) =>
+                  setSavedScrollOffset(
+                    `${effectivePersistKey}:page`,
+                    e.nativeEvent.contentOffset.y
+                  )
+                }
               >
                 {scanData.imageUri ? (
                   <View
@@ -515,7 +645,7 @@ export const ScanSummaryModal: React.FC<ScanSummaryModalProps> = ({
                 )}
               </ScrollView>
             </View>
-          )}
+          </View>
 
           {/* Action Footer */}
           {isHistory ? (
@@ -745,6 +875,26 @@ const styles = StyleSheet.create({
   },
   scrollList: {
     flex: 1,
+  },
+  listStage: {
+    flex: 1,
+    position: 'relative',
+    overflow: 'hidden',
+  },
+  listPanel: {
+    flex: 1,
+    zIndex: 1,
+    backgroundColor: '#16161A',
+  },
+  listPanelHidden: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    opacity: 0,
+    zIndex: -1,
+    ...(Platform.OS === 'web' ? ({ visibility: 'hidden' } as any) : null),
   },
   listContent: {
     paddingBottom: 16,

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { ComponentRef, useEffect, useRef } from 'react';
 import {
   Modal,
   StyleSheet,
@@ -10,6 +10,9 @@ import {
   Pressable,
 } from 'react-native';
 import { KanjiEntry } from '../types';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
+import { CopyChip } from './CopyChip';
+import { scheduleRestoreOffset, setSavedScrollOffset } from '../utils/scrollMemory';
 
 interface KanjiDetailModalProps {
   entry: KanjiEntry | null;
@@ -22,6 +25,19 @@ export const KanjiDetailModal: React.FC<KanjiDetailModalProps> = ({
   visible,
   onClose,
 }) => {
+  const { copiedKey, copyText } = useCopyFeedback();
+  const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+
+  const scrollKey = entry ? `kanji-detail:${entry.kanji}` : '';
+
+  useEffect(() => {
+    if (visible && scrollKey) {
+      scheduleRestoreOffset(scrollKey, (y) => {
+        scrollRef.current?.scrollTo({ y, animated: false });
+      });
+    }
+  }, [visible, scrollKey]);
+
   if (!entry) return null;
 
   const openJisho = () => {
@@ -57,9 +73,23 @@ export const KanjiDetailModal: React.FC<KanjiDetailModalProps> = ({
                 <Text style={styles.metaSub}>Freq Rank #{entry.jishoFreq}</Text>
               )}
             </View>
+            <CopyChip
+              copied={copiedKey === entry.kanji}
+              onPress={() => void copyText(entry.kanji)}
+            />
           </View>
 
-          <ScrollView style={styles.body} showsVerticalScrollIndicator={false}>
+          <ScrollView
+            ref={scrollRef}
+            style={styles.body}
+            showsVerticalScrollIndicator={false}
+            scrollEventThrottle={16}
+            onScroll={(e) => {
+              if (scrollKey) {
+                setSavedScrollOffset(scrollKey, e.nativeEvent.contentOffset.y);
+              }
+            }}
+          >
             <View style={styles.section}>
               <Text style={styles.label}>Meanings</Text>
               <Text style={styles.value}>

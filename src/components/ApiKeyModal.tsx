@@ -253,7 +253,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 10,
     color: '#FFF',
-    fontSize: 13,
+    fontSize: 16,
     borderWidth: 1,
     borderColor: '#282832',
   },

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { ComponentRef, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
@@ -19,6 +19,13 @@ import { recordScanData } from '../services/storage';
 import { scanMangaImage, scanMangaText } from '../services/visionScanner';
 import { ExtractedScanData } from '../types';
 import { showAlert, confirmAction } from '../utils/alerts';
+import {
+  clearSavedScrollOffset,
+  scheduleRestoreOffset,
+  setSavedScrollOffset,
+} from '../utils/scrollMemory';
+
+const SCAN_SCROLL_KEY = 'scan:main';
 
 const MAX_IMAGE_DIM = 1280;
 
@@ -169,6 +176,7 @@ async function prepareImageForScan(
 }
 
 interface ScanTabProps {
+  isActive?: boolean;
   onScanRecorded: () => void;
   isScanning: boolean;
   setIsScanning: (val: boolean) => void;
@@ -179,6 +187,7 @@ interface ScanTabProps {
 }
 
 export const ScanTab: React.FC<ScanTabProps> = ({
+  isActive = true,
   onScanRecorded,
   isScanning,
   setIsScanning,
@@ -191,6 +200,19 @@ export const ScanTab: React.FC<ScanTabProps> = ({
   const [pendingPhoto, setPendingPhoto] = useState<PreparedPhoto | null>(null);
   const [failedPhoto, setFailedPhoto] = useState<PreparedPhoto | null>(null);
   const [isAdjustingPhoto, setIsAdjustingPhoto] = useState(false);
+  const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+
+  useEffect(() => {
+    if (isActive) {
+      scheduleRestoreOffset(SCAN_SCROLL_KEY, (y) => {
+        scrollRef.current?.scrollTo({ y, animated: false });
+      });
+    }
+  }, [isActive]);
+
+  const liveSummaryKey = scanData
+    ? `live-${scanData.individual.all.slice(0, 6).join('')}-${scanData.blurbs?.[0]?.japanese.slice(0, 8) || ''}-${scanData.blurbs?.length || 0}`
+    : 'live-empty';
 
   const handleExtracted = (data: ExtractedScanData) => {
     if (
@@ -344,6 +366,7 @@ export const ScanTab: React.FC<ScanTabProps> = ({
     if (!scanData) return;
     try {
       const { newKanjiCount, updatedKanjiCount, newCompoundCount } = await recordScanData(scanData);
+      clearSavedScrollOffset(liveSummaryKey);
       setShowSummary(false);
       setScanData(null);
       onScanRecorded();
@@ -362,6 +385,7 @@ export const ScanTab: React.FC<ScanTabProps> = ({
       'Discard this unsaved scan? It has not been saved to your Catalog or History yet.',
       'Discard',
       () => {
+        clearSavedScrollOffset(liveSummaryKey);
         setShowSummary(false);
         setScanData(null);
       }
@@ -369,7 +393,13 @@ export const ScanTab: React.FC<ScanTabProps> = ({
   };
 
   return (
-    <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+    <ScrollView
+      ref={scrollRef}
+      style={styles.container}
+      contentContainerStyle={styles.content}
+      scrollEventThrottle={16}
+      onScroll={(e) => setSavedScrollOffset(SCAN_SCROLL_KEY, e.nativeEvent.contentOffset.y)}
+    >
       {/* Pending Scan Banner if minimized */}
       {scanData && !isScanning && !showSummary && (
         <View style={styles.heldNoticeBox}>
@@ -546,11 +576,8 @@ export const ScanTab: React.FC<ScanTabProps> = ({
       </Modal>
 
       <ScanSummaryModal
-        key={
-          scanData
-            ? `live-${scanData.individual.all.slice(0, 6).join('')}-${scanData.blurbs?.[0]?.japanese.slice(0, 8) || ''}-${scanData.blurbs?.length || 0}`
-            : 'live-empty'
-        }
+        key={liveSummaryKey}
+        persistKey={scanData ? liveSummaryKey : undefined}
         visible={showSummary}
         scanData={scanData}
         onSave={handleSaveToCatalog}
@@ -679,7 +706,7 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     padding: 10,
     color: '#FFF',
-    fontSize: 14,
+    fontSize: 16,
     minHeight: 80,
     textAlignVertical: 'top',
     borderWidth: 1,

@@ -118,8 +118,6 @@ function MainApp() {
       if (scanData && !isScanning) {
         setShowSummary(true);
       }
-    } else {
-      refreshData();
     }
   };
 
@@ -171,10 +169,15 @@ function MainApp() {
         </View>
       </View>
 
-      {/* Main Content with Persistent Tabs */}
+      {/* Main Content with Persistent Non-Collapsing Tabs */}
       <View style={styles.body}>
-        <View style={[styles.tabView, activeTab !== 'scan' && styles.tabHidden]}>
+        <View
+          aria-hidden={activeTab !== 'scan'}
+          pointerEvents={activeTab === 'scan' ? 'auto' : 'none'}
+          style={[styles.tabView, activeTab !== 'scan' && styles.tabHidden]}
+        >
           <ScanTab
+            isActive={activeTab === 'scan'}
             onScanRecorded={handleScanRecorded}
             isScanning={isScanning}
             setIsScanning={setIsScanning}
@@ -185,8 +188,13 @@ function MainApp() {
           />
         </View>
 
-        <View style={[styles.tabView, activeTab !== 'catalog' && styles.tabHidden]}>
+        <View
+          aria-hidden={activeTab !== 'catalog'}
+          pointerEvents={activeTab === 'catalog' ? 'auto' : 'none'}
+          style={[styles.tabView, activeTab !== 'catalog' && styles.tabHidden]}
+        >
           <CatalogTab
+            isActive={activeTab === 'catalog'}
             catalog={catalog}
             compoundsCatalog={compoundsCatalog}
             stats={stats}
@@ -195,8 +203,13 @@ function MainApp() {
           />
         </View>
 
-        <View style={[styles.tabView, activeTab !== 'history' && styles.tabHidden]}>
+        <View
+          aria-hidden={activeTab !== 'history'}
+          pointerEvents={activeTab === 'history' ? 'auto' : 'none'}
+          style={[styles.tabView, activeTab !== 'history' && styles.tabHidden]}
+        >
           <HistoryTab
+            isActive={activeTab === 'history'}
             history={history}
             onRefresh={refreshData}
             onGoToScan={() => handleTabPress('scan')}
@@ -354,12 +367,23 @@ const styles = StyleSheet.create({
   },
   body: {
     flex: 1,
+    position: 'relative',
+    overflow: 'hidden',
   },
   tabView: {
     flex: 1,
+    zIndex: 1,
+    backgroundColor: '#111113',
   },
   tabHidden: {
-    display: 'none',
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    opacity: 0,
+    zIndex: -1,
+    ...(Platform.OS === 'web' ? ({ visibility: 'hidden' } as any) : null),
   },
   nav: {
     flexDirection: 'row',

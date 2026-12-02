@@ -1,14 +1,23 @@
 import React from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { KanjiEntry } from '../types';
+import { CopyChip } from './CopyChip';
 
 interface KanjiCardProps {
   entry: KanjiEntry;
   onPress: () => void;
   resemblanceRank?: number;
+  copied?: boolean;
+  onCopy?: () => void;
 }
 
-export const KanjiCard: React.FC<KanjiCardProps> = ({ entry, onPress, resemblanceRank }) => {
+export const KanjiCard: React.FC<KanjiCardProps> = ({
+  entry,
+  onPress,
+  resemblanceRank,
+  copied = false,
+  onCopy,
+}) => {
   const meaning = entry.meanings.slice(0, 2).join(', ');
   const readings = [
     ...(entry.onyomi.slice(0, 1) || []),
@@ -16,7 +25,12 @@ export const KanjiCard: React.FC<KanjiCardProps> = ({ entry, onPress, resemblanc
   ].join(' / ');
 
   return (
-    <TouchableOpacity style={styles.card} onPress={onPress} activeOpacity={0.7}>
+    <TouchableOpacity
+      style={styles.card}
+      onPress={onPress}
+      onLongPress={onCopy}
+      activeOpacity={0.7}
+    >
       <Text style={styles.char}>{entry.kanji}</Text>
       <View style={styles.info}>
         <View style={styles.topRow}>
@@ -44,6 +58,7 @@ export const KanjiCard: React.FC<KanjiCardProps> = ({ entry, onPress, resemblanc
           {readings || '—'}
         </Text>
       </View>
+      {onCopy ? <CopyChip copied={copied} onPress={onCopy} /> : null}
     </TouchableOpacity>
   );
 };
