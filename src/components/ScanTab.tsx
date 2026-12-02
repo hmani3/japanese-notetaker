@@ -15,9 +15,9 @@ import * as ImagePicker from 'expo-image-picker';
 import * as Clipboard from 'expo-clipboard';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import { ScanSummaryModal } from './ScanSummaryModal';
-import { recordScanData } from '../services/storage';
+import { recordScanData, loadScanMode, saveScanMode } from '../services/storage';
 import { scanMangaImage, scanMangaText } from '../services/visionScanner';
-import { ExtractedScanData } from '../types';
+import { ExtractedScanData, ScanMode } from '../types';
 import { showAlert, confirmAction } from '../utils/alerts';
 import {
   clearSavedScrollOffset,
@@ -27,7 +27,15 @@ import {
 
 const SCAN_SCROLL_KEY = 'scan:main';
 
-const MAX_IMAGE_DIM = 1280;
+const FAST_IMAGE_DIM = 1280;
+const FAST_IMAGE_QUALITY = 0.8;
+const ACCURATE_IMAGE_DIM = 1600;
+const ACCURATE_IMAGE_QUALITY = 0.86;
+
+function getLiveSummaryKey(data: ExtractedScanData | null): string {
+  if (!data) return 'live-empty';
+  return `live-${data.individual.all.slice(0, 6).join('')}-${data.blurbs?.[0]?.japanese.slice(0, 8) || ''}-${data.blurbs?.length || 0}`;
+}
 
 interface PreparedPhoto {
   /** Normalized 0° image URI (file:// on native or data URL on web) for lossless re-rotation */
@@ -44,7 +52,9 @@ interface PreparedPhoto {
  */
 async function prepareImageOnWeb(
   uri: string,
-  rotateDeg: number
+  rotateDeg: number,
+  maxDim: number,
+  quality: number
 ): Promise<{ uri: string; base64: string; aspectRatio: number }> {
   if (typeof document === 'undefined' || typeof window === 'undefined') {
     throw new Error('Browser canvas unavailable.');
@@ -61,7 +71,7 @@ async function prepareImageOnWeb(
           return;
         }
 
-        const scale = Math.min(1, MAX_IMAGE_DIM / Math.max(srcW, srcH));
+        const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
         const drawW = Math.max(1, Math.round(srcW * scale));
         const drawH = Math.max(1, Math.round(srcH * scale));
 
@@ -85,7 +95,7 @@ async function prepareImageOnWeb(
         }
         ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
 
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+        const dataUrl = canvas.toDataURL('image/jpeg', quality);
         canvas.width = 0;
         canvas.height = 0;
 
@@ -110,19 +120,21 @@ async function prepareImageOnWeb(
 
 /**
  * Normalizes EXIF orientation directly onto JPEG bitmap pixels, applies `rotateDeg`,
- * and downscales to 1280px max dimension across Web, iOS, and Android.
+ * and downscales to `maxDim` across Web, iOS, and Android.
  */
 async function prepareImageForScan(
   sourceUri: string,
   rotateDeg: number = 0,
-  existingBaseUri?: string
+  existingBaseUri?: string,
+  maxDim: number = ACCURATE_IMAGE_DIM,
+  quality: number = ACCURATE_IMAGE_QUALITY
 ): Promise<PreparedPhoto> {
   const normalizedDeg = ((rotateDeg % 360) + 360) % 360;
   const inputUri = existingBaseUri || sourceUri;
 
   if (Platform.OS === 'web') {
     try {
-      const encoded = await prepareImageOnWeb(inputUri, normalizedDeg);
+      const encoded = await prepareImageOnWeb(inputUri, normalizedDeg, maxDim, quality);
       return {
         baseUri: existingBaseUri || encoded.uri,
         uri: encoded.uri,
@@ -136,8 +148,8 @@ async function prepareImageForScan(
   }
 
   const ctx = ImageManipulator.manipulate(inputUri, {
-    maxWidth: MAX_IMAGE_DIM,
-    maxHeight: MAX_IMAGE_DIM,
+    maxWidth: maxDim,
+    maxHeight: maxDim,
   });
   let imageRef: Awaited<ReturnType<typeof ctx.renderAsync>> | null = null;
   try {
@@ -146,7 +158,7 @@ async function prepareImageForScan(
     }
     imageRef = await ctx.renderAsync();
     const result = await imageRef.saveAsync({
-      compress: 0.8,
+      compress: quality,
       format: SaveFormat.JPEG,
       base64: true,
     });
@@ -175,6 +187,71 @@ async function prepareImageForScan(
   }
 }
 
+interface ScanModeToggleProps {
+  mode: ScanMode;
+  onChange: (mode: ScanMode) => void;
+  disabled?: boolean;
+  compact?: boolean;
+}
+
+const ScanModeToggle: React.FC<ScanModeToggleProps> = ({
+  mode,
+  onChange,
+  disabled = false,
+  compact = false,
+}) => (
+  <View style={[styles.modeRow, compact && styles.modeRowCompact]}>
+    <View style={styles.modeLabelWrap}>
+      <Text style={styles.modeLabel}>Scan Precision</Text>
+      <Text style={styles.modeDesc}>
+        {mode === 'fast'
+          ? 'Quick results · lower latency'
+          : 'Higher detail · deeper reading'}
+      </Text>
+    </View>
+    <View style={styles.modeSwitch}>
+      <TouchableOpacity
+        style={[
+          styles.modeOption,
+          mode === 'fast' && styles.modeOptionActive,
+          disabled && styles.btnDisabled,
+        ]}
+        onPress={() => onChange('fast')}
+        disabled={disabled}
+        activeOpacity={0.75}
+      >
+        <Text
+          style={[
+            styles.modeOptionText,
+            mode === 'fast' && styles.modeOptionTextActive,
+          ]}
+        >
+          Fast
+        </Text>
+      </TouchableOpacity>
+      <TouchableOpacity
+        style={[
+          styles.modeOption,
+          mode === 'accurate' && styles.modeOptionActive,
+          disabled && styles.btnDisabled,
+        ]}
+        onPress={() => onChange('accurate')}
+        disabled={disabled}
+        activeOpacity={0.75}
+      >
+        <Text
+          style={[
+            styles.modeOptionText,
+            mode === 'accurate' && styles.modeOptionTextActive,
+          ]}
+        >
+          Accurate
+        </Text>
+      </TouchableOpacity>
+    </View>
+  </View>
+);
+
 interface ScanTabProps {
   isActive?: boolean;
   onScanRecorded: () => void;
@@ -197,10 +274,23 @@ export const ScanTab: React.FC<ScanTabProps> = ({
   setShowSummary,
 }) => {
   const [directText, setDirectText] = useState('');
+  const [scanMode, setScanMode] = useState<ScanMode>('fast');
   const [pendingPhoto, setPendingPhoto] = useState<PreparedPhoto | null>(null);
   const [failedPhoto, setFailedPhoto] = useState<PreparedPhoto | null>(null);
   const [isAdjustingPhoto, setIsAdjustingPhoto] = useState(false);
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+
+  useEffect(() => {
+    let active = true;
+    loadScanMode()
+      .then((stored) => {
+        if (active) setScanMode(stored);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (isActive) {
@@ -210,9 +300,12 @@ export const ScanTab: React.FC<ScanTabProps> = ({
     }
   }, [isActive]);
 
-  const liveSummaryKey = scanData
-    ? `live-${scanData.individual.all.slice(0, 6).join('')}-${scanData.blurbs?.[0]?.japanese.slice(0, 8) || ''}-${scanData.blurbs?.length || 0}`
-    : 'live-empty';
+  const handleChangeScanMode = (nextMode: ScanMode) => {
+    setScanMode(nextMode);
+    void saveScanMode(nextMode);
+  };
+
+  const liveSummaryKey = getLiveSummaryKey(scanData);
 
   const handleExtracted = (data: ExtractedScanData) => {
     if (
@@ -223,6 +316,7 @@ export const ScanTab: React.FC<ScanTabProps> = ({
       showAlert('No Content Found', 'No Kanji, compounds, or dialogue detected on this page.');
       return;
     }
+    clearSavedScrollOffset(getLiveSummaryKey(data));
     setFailedPhoto(null);
     setScanData(data);
     setShowSummary(true);
@@ -272,7 +366,17 @@ export const ScanTab: React.FC<ScanTabProps> = ({
     setFailedPhoto(null);
     setIsScanning(true);
     try {
-      const data = await scanMangaImage(photo.base64, 'image/jpeg');
+      const uploadPhoto =
+        scanMode === 'fast'
+          ? await prepareImageForScan(
+              photo.baseUri,
+              photo.rotationDeg,
+              photo.baseUri,
+              FAST_IMAGE_DIM,
+              FAST_IMAGE_QUALITY
+            )
+          : photo;
+      const data = await scanMangaImage(uploadPhoto.base64, 'image/jpeg', scanMode);
       data.imageUri = photo.uri;
       data.imageAspectRatio = photo.aspectRatio;
       setIsScanning(false);
@@ -335,7 +439,7 @@ export const ScanTab: React.FC<ScanTabProps> = ({
     }
     setIsScanning(true);
     try {
-      const data = await scanMangaText(text);
+      const data = await scanMangaText(text, scanMode);
       setIsScanning(false);
       handleExtracted(data);
     } catch (err: any) {
@@ -352,7 +456,7 @@ export const ScanTab: React.FC<ScanTabProps> = ({
     }
     setIsScanning(true);
     try {
-      const data = await scanMangaText(directText);
+      const data = await scanMangaText(directText, scanMode);
       setIsScanning(false);
       setDirectText('');
       handleExtracted(data);
@@ -444,10 +548,19 @@ export const ScanTab: React.FC<ScanTabProps> = ({
           <Text style={styles.sectionHeader}>Scan Manga Page</Text>
           <Text style={styles.sectionHint}>Auto-orient & rotate preview</Text>
         </View>
+        <ScanModeToggle
+          mode={scanMode}
+          onChange={handleChangeScanMode}
+          disabled={isScanning || isAdjustingPhoto}
+        />
         {isScanning ? (
           <View style={styles.loadingBox}>
             <ActivityIndicator size="small" color="#E05666" />
-            <Text style={styles.loadingText}>Reading Kanji, Compounds & Dialogue...</Text>
+            <Text style={styles.loadingText}>
+              {scanMode === 'accurate'
+                ? 'Deep-reading Kanji, Compounds & Dialogue...'
+                : 'Reading Kanji, Compounds & Dialogue...'}
+            </Text>
             <Text style={styles.loadingHint}>Follows right-to-left manga panel order.</Text>
           </View>
         ) : isAdjustingPhoto && !pendingPhoto ? (
@@ -562,6 +675,13 @@ export const ScanTab: React.FC<ScanTabProps> = ({
                 <Text style={styles.rotateBtnText}>⟳ Rotate 90° Right</Text>
               </TouchableOpacity>
             </View>
+
+            <ScanModeToggle
+              mode={scanMode}
+              onChange={handleChangeScanMode}
+              disabled={isAdjustingPhoto || isScanning}
+              compact
+            />
 
             <TouchableOpacity
               style={[styles.scanConfirmBtn, isAdjustingPhoto && styles.btnDisabled]}
@@ -828,5 +948,61 @@ const styles = StyleSheet.create({
     color: '#FFF',
     fontSize: 14,
     fontWeight: 'bold',
+  },
+  modeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#131317',
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: '#25252E',
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    gap: 8,
+  },
+  modeRowCompact: {
+    paddingVertical: 7,
+  },
+  modeLabelWrap: {
+    flex: 1,
+  },
+  modeLabel: {
+    color: '#D8D8E4',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  modeDesc: {
+    color: '#7A7A8E',
+    fontSize: 10,
+    marginTop: 1,
+  },
+  modeSwitch: {
+    flexDirection: 'row',
+    backgroundColor: '#1B1B22',
+    borderRadius: 6,
+    padding: 2,
+    borderWidth: 1,
+    borderColor: '#2B2B36',
+    gap: 2,
+  },
+  modeOption: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 4,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modeOptionActive: {
+    backgroundColor: '#E05666',
+  },
+  modeOptionText: {
+    color: '#8E8EA0',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  modeOptionTextActive: {
+    color: '#FFF',
+    fontWeight: '700',
   },
 });

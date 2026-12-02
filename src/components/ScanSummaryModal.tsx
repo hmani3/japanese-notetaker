@@ -16,7 +16,12 @@ import { lookupKanji } from '../services/dictionary';
 import { KanjiDetailModal } from './KanjiDetailModal';
 import { CopyChip } from './CopyChip';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
-import { scheduleRestoreOffset, setSavedScrollOffset } from '../utils/scrollMemory';
+import {
+  getSavedViewMode,
+  scheduleRestoreOffset,
+  setSavedScrollOffset,
+  setSavedViewMode,
+} from '../utils/scrollMemory';
 
 interface ScanSummaryModalProps {
   visible: boolean;
@@ -32,7 +37,6 @@ interface ScanSummaryModalProps {
 }
 
 type ViewMode = 'individual' | 'compounds' | 'blurbs' | 'page';
-const persistedViewModes = new Map<string, ViewMode>();
 type KanjiSortMode = 'order' | 'frequency' | 'difficulty';
 type CompoundSortMode = 'order' | 'frequency' | 'length';
 
@@ -62,8 +66,9 @@ export const ScanSummaryModal: React.FC<ScanSummaryModalProps> = ({
   persistKey,
 }) => {
   const effectivePersistKey = persistKey || (isHistory ? 'history:active' : 'live:active');
-  const [viewMode, setViewMode] = useState<ViewMode>(
-    () => persistedViewModes.get(effectivePersistKey) || 'individual'
+  const viewModeStorageKey = `${effectivePersistKey}:viewmode`;
+  const [viewMode, setViewMode] = useState<ViewMode>(() =>
+    getSavedViewMode<ViewMode>(viewModeStorageKey, 'individual')
   );
   const [kanjiSort, setKanjiSort] = useState<KanjiSortMode>('order');
   const [compoundSort, setCompoundSort] = useState<CompoundSortMode>('order');
@@ -83,7 +88,7 @@ export const ScanSummaryModal: React.FC<ScanSummaryModalProps> = ({
     viewMode === 'page' && !scanData?.imageUri ? 'individual' : viewMode;
 
   const handleSelectViewMode = (mode: ViewMode) => {
-    persistedViewModes.set(effectivePersistKey, mode);
+    setSavedViewMode(viewModeStorageKey, mode);
     setViewMode(mode);
   };
 
@@ -438,6 +443,13 @@ export const ScanSummaryModal: React.FC<ScanSummaryModalProps> = ({
                     e.nativeEvent.contentOffset.y
                   )
                 }
+                ListEmptyComponent={
+                  <View style={styles.emptyBlurbs}>
+                    <Text style={styles.emptyBlurbsText}>
+                      No individual Kanji detected on this page.
+                    </Text>
+                  </View>
+                }
                 renderItem={({ item }) => {
                   const meaningPreview = item.meanings.slice(0, 2).join(', ');
                   const readingsPreview = [
@@ -501,6 +513,13 @@ export const ScanSummaryModal: React.FC<ScanSummaryModalProps> = ({
                     `${effectivePersistKey}:compounds`,
                     e.nativeEvent.contentOffset.y
                   )
+                }
+                ListEmptyComponent={
+                  <View style={styles.emptyBlurbs}>
+                    <Text style={styles.emptyBlurbsText}>
+                      No compound words detected on this page.
+                    </Text>
+                  </View>
                 }
                 renderItem={({ item }) => {
                   const copyId = `compound:${item.compound}`;

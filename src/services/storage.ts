@@ -5,6 +5,7 @@ import {
   ExtractedScanData,
   KanjiEntry,
   ScanHistoryRecord,
+  ScanMode,
   ScanStats,
 } from '../types';
 import { lookupKanji } from './dictionary';
@@ -14,6 +15,24 @@ const COMPOUNDS_STORAGE_KEY = '@manga_kanji_compounds_v1';
 const HISTORY_STORAGE_KEY = '@manga_kanji_history_v1';
 const STATS_STORAGE_KEY = '@manga_kanji_stats_v1';
 const PENDING_SCAN_STORAGE_KEY = '@manga_kanji_pending_scan_v1';
+const SCAN_MODE_STORAGE_KEY = '@manga_kanji_scan_mode_v1';
+
+export async function loadScanMode(): Promise<ScanMode> {
+  try {
+    const raw = await AsyncStorage.getItem(SCAN_MODE_STORAGE_KEY);
+    return raw === 'accurate' ? 'accurate' : 'fast';
+  } catch {
+    return 'fast';
+  }
+}
+
+export async function saveScanMode(mode: ScanMode): Promise<void> {
+  try {
+    await AsyncStorage.setItem(SCAN_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage write errors
+  }
+}
 
 export async function loadPendingScan(): Promise<ExtractedScanData | null> {
   try {

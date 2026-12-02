@@ -24,6 +24,8 @@ export interface CompoundEntry {
 export type Catalog = Record<string, KanjiEntry>;
 export type CompoundsCatalog = Record<string, CompoundEntry>;
 
+export type ScanMode = 'fast' | 'accurate';
+
 export interface ScanStats {
   totalScans: number;
   totalKanjiSeen: number;

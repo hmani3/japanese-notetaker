@@ -260,12 +260,13 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
       });
     }
 
+    const effectiveSort = sortMode === 'resemblance' ? 'frequency' : sortMode;
     return list.sort((a, b) => {
-      if (sortMode === 'frequency') {
+      if (effectiveSort === 'frequency') {
         return b.frequency - a.frequency;
-      } else if (sortMode === 'recent') {
+      } else if (effectiveSort === 'recent') {
         return new Date(b.lastSeen).getTime() - new Date(a.lastSeen).getTime();
-      } else if (sortMode === 'jlpt_or_length') {
+      } else if (effectiveSort === 'jlpt_or_length') {
         return b.compound.length - a.compound.length;
       }
       return 0;
@@ -370,19 +371,31 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
 
       {/* Search Input Row with Draw Search Button */}
       <View style={styles.searchRow}>
-        <TextInput
-          style={styles.searchInput}
-          placeholder={
-            viewMode === 'individual'
-              ? kanjiScope === 'jisho'
-                ? 'Search all 13,108 Jisho Kanji...'
-                : 'Filter by Kanji, meaning, or reading...'
-              : 'Filter compounds, readings, or meanings...'
-          }
-          placeholderTextColor="#666"
-          value={searchQuery}
-          onChangeText={setSearchQuery}
-        />
+        <View style={styles.searchInputWrap}>
+          <TextInput
+            style={styles.searchInput}
+            placeholder={
+              viewMode === 'individual'
+                ? kanjiScope === 'jisho'
+                  ? 'Search all 13,108 Jisho Kanji...'
+                  : 'Filter by Kanji, meaning, or reading...'
+                : 'Filter compounds, readings, or meanings...'
+            }
+            placeholderTextColor="#666"
+            value={searchQuery}
+            onChangeText={setSearchQuery}
+          />
+          {searchQuery.length > 0 && (
+            <TouchableOpacity
+              style={styles.searchClearBtn}
+              onPress={() => setSearchQuery('')}
+              accessibilityLabel="Clear search"
+              activeOpacity={0.7}
+            >
+              <Text style={styles.searchClearBtnText}>✕</Text>
+            </TouchableOpacity>
+          )}
+        </View>
         {viewMode === 'individual' && (
           <TouchableOpacity
             style={[
@@ -442,10 +455,22 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
         )}
 
         <TouchableOpacity
-          style={[styles.sortBtn, sortMode === 'frequency' && styles.sortBtnActive]}
+          style={[
+            styles.sortBtn,
+            (sortMode === 'frequency' ||
+              (viewMode === 'compounds' && sortMode === 'resemblance')) &&
+              styles.sortBtnActive,
+          ]}
           onPress={() => setSortMode('frequency')}
         >
-          <Text style={[styles.sortBtnText, sortMode === 'frequency' && styles.sortBtnTextActive]}>
+          <Text
+            style={[
+              styles.sortBtnText,
+              (sortMode === 'frequency' ||
+                (viewMode === 'compounds' && sortMode === 'resemblance')) &&
+                styles.sortBtnTextActive,
+            ]}
+          >
             {viewMode === 'individual' && kanjiScope === 'jisho' ? 'Common' : 'Frequency'}
           </Text>
         </TouchableOpacity>
@@ -671,16 +696,36 @@ const styles = StyleSheet.create({
     gap: 8,
     marginBottom: 8,
   },
-  searchInput: {
+  searchInputWrap: {
     flex: 1,
+    position: 'relative',
+    justifyContent: 'center',
+  },
+  searchInput: {
     backgroundColor: '#18181C',
     borderRadius: 6,
-    paddingHorizontal: 12,
+    paddingLeft: 12,
+    paddingRight: 36,
     paddingVertical: 8,
     color: '#FFF',
     fontSize: 16,
     borderWidth: 1,
     borderColor: '#26262C',
+  },
+  searchClearBtn: {
+    position: 'absolute',
+    right: 6,
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    backgroundColor: '#25252E',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  searchClearBtnText: {
+    color: '#AAA',
+    fontSize: 12,
+    fontWeight: '700',
   },
   drawBtn: {
     backgroundColor: '#202028',

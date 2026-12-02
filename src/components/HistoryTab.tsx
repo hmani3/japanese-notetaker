@@ -10,7 +10,11 @@ import { ExtractedScanData, ScanHistoryRecord } from '../types';
 import { deleteHistoryRecord, saveHistory } from '../services/storage';
 import { ScanSummaryModal } from './ScanSummaryModal';
 import { confirmAction } from '../utils/alerts';
-import { scheduleRestoreOffset, setSavedScrollOffset } from '../utils/scrollMemory';
+import {
+  clearSavedScrollOffset,
+  scheduleRestoreOffset,
+  setSavedScrollOffset,
+} from '../utils/scrollMemory';
 
 const HISTORY_SCROLL_KEY = 'history:list';
 
@@ -73,6 +77,7 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
   const handleDeleteScan = (id: string) => {
     confirmAction('Delete Scan', 'Remove this scan record from your history?', 'Delete', async () => {
       await deleteHistoryRecord(id);
+      clearSavedScrollOffset(`history:${id}`);
       onRefresh();
       if (selectedScan?.id === id) {
         setSelectedScan(null);
@@ -87,6 +92,9 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
       'Clear All',
       async () => {
         await saveHistory([]);
+        clearSavedScrollOffset(HISTORY_SCROLL_KEY);
+        clearSavedScrollOffset('history');
+        setSelectedScan(null);
         onRefresh();
       }
     );
