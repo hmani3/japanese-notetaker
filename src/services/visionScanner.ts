@@ -3,6 +3,11 @@ import { DialogueBlurb, ExtractedScanData, ScanMode, ScannedCompoundItem } from 
 import { lookupKanji } from './dictionary';
 import { extractKanji } from './kanjiExtractor';
 import { katakanaToHiragana } from '../utils/kanaSearch';
+import {
+  alignFurigana,
+  parseRubyNotation,
+  rubySegmentsToPlainReading,
+} from '../utils/furigana';
 
 const API_KEY_STORAGE = '@manga_kanji_gemini_key';
 const DEFAULT_KEY = process.env.EXPO_PUBLIC_GEMINI_API_KEY || '';
@@ -102,6 +107,11 @@ const SCAN_RESPONSE_SCHEMA = {
             type: 'STRING',
             description: 'Exact Japanese text transcribed from the bubble (omit tiny furigana).',
           },
+          furigana: {
+            type: 'STRING',
+            description:
+              'Exact Japanese text with contextual hiragana furigana in square brackets directly after every Kanji or Kanji compound (e.g. 貴様[きさま]、禁忌[きんき]の書[しょ]を開[ひら]いたな！). Put brackets ONLY on Kanji, never on kana/katakana, ZERO kanji or romaji inside brackets.',
+          },
           reading: {
             type: 'STRING',
             description:
@@ -122,7 +132,7 @@ const SCAN_RESPONSE_SCHEMA = {
             items: { type: 'INTEGER' },
           },
         },
-        required: ['japanese', 'reading', 'translation', 'notes', 'box'],
+        required: ['japanese', 'furigana', 'reading', 'translation', 'notes', 'box'],
       },
     },
     compounds: {
@@ -146,22 +156,22 @@ const SCAN_RESPONSE_SCHEMA = {
 const SYSTEM_INSTRUCTION =
   'You are an expert Japanese manga OCR engine and literary translator.\n' +
   '1. READING ORDER (CRITICAL): Read panels strictly top-right -> left across row -> top-to-bottom down the page. Inside each panel, read speech/narration bubbles rightmost -> leftmost. Inside each vertical bubble, read columns rightmost -> leftmost, top -> bottom. Omit tiny furigana ruby text and pure kana SFX.\n' +
-  '2. SENTENCE READINGS: For every blurb, write "reading" as the full sentence converted cleanly into hiragana (keep katakana loanwords and punctuation; add natural word/phrase spaces; ZERO kanji and ZERO romaji).\n' +
+  '2. SENTENCE READINGS & INLINE FURIGANA: For every blurb, output both "furigana" (inline 漢字[かんじ] ruby notation on every Kanji/compound ONLY, keeping kana/katakana/punctuation outside brackets) and "reading" (the full sentence converted cleanly into hiragana; keep katakana loanwords and punctuation; add natural word/phrase spaces; ZERO kanji and ZERO romaji).\n' +
   '3. COMPLETE COMPOUNDS COVERAGE: Walk through blurb #1, #2, ... sequentially from first character to last and extract EVERY word containing at least one Kanji—all 2+ kanji jukugo, kanji+okurigana verbs/adjectives, names, and standalone kanji words—without skipping any. Every Kanji in "blurbs" must be represented in "compounds" in exact appearance order.\n' +
   '4. TRANSLATOR NUANCE NOTES: Write "notes" strictly in ENGLISH like a concise editorial translator footnote when there is genuine Japanese literary, cultural, archaic, dialectal, idiomatic, or register nuance (e.g., Kansai dialect, classical grammar, ateji, subtle keigo shift, or literary allusion). Cite ALL Japanese examples strictly in hiragana/kanji—NEVER use romaji anywhere in notes. Never write stilted phrasing like "Uses X to show..." or plot recaps. If a line is straightforward everyday Japanese, strictly return "".';
 
 const SYSTEM_INSTRUCTION_ACCURATE =
   'You are an expert Japanese manga OCR engine and literary translator.\n' +
   '1. READING ORDER & BOUNDARIES (CRITICAL): Divide the page by visible panel borders/gutters into horizontal rows top -> bottom, and read panels rightmost -> leftmost across each row. Always finish EVERY speech/thought/narration bubble inside the current panel frame (rightmost -> leftmost, top -> bottom within that panel) BEFORE crossing the gutter into the next panel to the left. Inside each vertical bubble, read columns rightmost -> leftmost, top -> bottom. Keep separate bubbles separate—never merge two speakers. Ignore tiny ruby furigana alongside kanji and background kana SFX.\n' +
-  '2. EXACT TRANSCRIPTION & SENTENCE READINGS: Transcribe every character faithfully including punctuation (…, ！, ？). For every blurb, write "reading" as the complete sentence in hiragana matching exact contextual pronunciations (keep katakana loanwords and punctuation; add natural word/phrase spaces; ZERO kanji characters and ZERO romaji).\n' +
+  '2. EXACT TRANSCRIPTION, INLINE FURIGANA & SENTENCE READINGS: Transcribe every character faithfully including punctuation (…, ！, ？). For every blurb, provide "furigana" using inline 漢字[かんじ] ruby brackets strictly around each Kanji/compound (e.g. 貴様[きさま]、開[ひら]いたな！) AND "reading" as the complete sentence in hiragana matching exact contextual pronunciations (keep katakana loanwords and punctuation; ZERO kanji characters and ZERO romaji).\n' +
   '3. COMPLETE COMPOUNDS COVERAGE: Walk sequentially from the first character of blurb #1 through the last blurb and extract EVERY word containing at least one Kanji—all 2+ kanji jukugo, kanji+okurigana verbs/adjectives/adverbs, proper names, and standalone 1-kanji nouns/pronouns/verbs (e.g. 俺, 書, 本)—without skipping a single Kanji. Double-check that EVERY Kanji appearing in "blurbs" is covered in "compounds" in exact reading order.\n' +
   '4. TRANSLATOR NUANCE NOTES: Write "notes" strictly in natural ENGLISH like a concise editorial translator footnote whenever there is genuine Japanese register/pronoun nuance (e.g., おれ, きさま), sentence-ending particle tone (e.g., 〜ぞ, 〜な, 〜だろ), dialect, archaic/classical grammar, proverb/idiom, wordplay, or cultural context. Cite ALL Japanese terms strictly in hiragana/kanji—NEVER romaji. Return "" only for bare interjections or completely neutral fragments.';
 
 const IMAGE_PROMPT =
-  'Read every bubble on this manga page in strict R->L, top->bottom panel order. Return "blurbs" (japanese, full hiragana reading with zero kanji/romaji, natural English translation, concise English literary/cultural notes with hiragana/kanji citations or "", and [ymin, xmin, ymax, xmax] box) and extract ALL Kanji words/compounds sequentially into "compounds".';
+  'Read every bubble on this manga page in strict R->L, top->bottom panel order. Return "blurbs" (japanese, inline 漢字[かんじ] furigana, full hiragana reading with zero kanji/romaji, natural English translation, concise English literary/cultural notes with hiragana/kanji citations or "", and [ymin, xmin, ymax, xmax] box) and extract ALL Kanji words/compounds sequentially into "compounds".';
 
 const IMAGE_PROMPT_ACCURATE =
-  'Carefully inspect all panel borders, gutters, and vertical/horizontal speech bubbles in strict R->L, top->bottom manga order (ignoring small ruby furigana and background SFX, keeping separate bubbles separate). Return "blurbs" (exact japanese, complete hiragana reading with zero kanji/romaji, natural English translation matching speaker tone, insightful English translator notes with hiragana/kanji citations whenever nuance/idiom/register exists or "", and [ymin, xmin, ymax, xmax] box) and extract EVERY Kanji word, verb, adjective, and standalone Kanji word sequentially into "compounds".';
+  'Carefully inspect all panel borders, gutters, and vertical/horizontal speech bubbles in strict R->L, top->bottom manga order (ignoring small ruby furigana and background SFX, keeping separate bubbles separate). Return "blurbs" (exact japanese, inline 漢字[かんじ] furigana, complete hiragana reading with zero kanji/romaji, natural English translation matching speaker tone, insightful English translator notes with hiragana/kanji citations whenever nuance/idiom/register exists or "", and [ymin, xmin, ymax, xmax] box) and extract EVERY Kanji word, verb, adjective, and standalone Kanji word sequentially into "compounds".';
 
 const NOTE_PREFIX_REGEX = /^(?:translator(?:'s)?\s+note|note|nuance|context)\s*[:：\-]\s*/i;
 const FILLER_NOTE_REGEX =
@@ -380,7 +390,16 @@ function parseJsonObjectStrict(jsonText: string): Record<string, any> {
 export function parseGeminiScanResponse(jsonText: string): ExtractedScanData {
   const parsed = parseJsonObjectStrict(jsonText);
 
-  // 1. Process blurbs first (canonical R->L, top-to-bottom order)
+  // 1. Pre-parse compound hints so furigana alignment can leverage exact compound readings
+  const rawCompounds = Array.isArray(parsed.compounds) ? parsed.compounds : [];
+  const compoundHints = rawCompounds
+    .filter((item: any) => item && (item.compound || item.word))
+    .map((item: any) => ({
+      compound: String(item.compound || item.word || '').trim(),
+      reading: String(item.reading || item.hiragana || '').trim(),
+    }));
+
+  // 2. Process blurbs first (canonical R->L, top-to-bottom order)
   const rawBlurbs = Array.isArray(parsed.blurbs) ? parsed.blurbs : [];
   const blurbs: DialogueBlurb[] = [];
   let blurbIndex = 0;
@@ -388,7 +407,8 @@ export function parseGeminiScanResponse(jsonText: string): ExtractedScanData {
   for (const item of rawBlurbs) {
     if (!item) continue;
     const japanese = String(item.japanese || item.text || item.original || '').trim();
-    const reading = String(item.reading || item.hiragana || '').trim();
+    const rawFurigana = String(item.furigana || item.ruby || '').trim();
+    let reading = String(item.reading || item.hiragana || '').trim();
     const translation = String(item.translation || item.english || '').trim();
     const strippedNotes = String(item.notes || item.explanation || item.subtleties || '')
       .trim()
@@ -405,10 +425,19 @@ export function parseGeminiScanResponse(jsonText: string): ExtractedScanData {
     }
 
     if (japanese || translation) {
+      const ruby =
+        (rawFurigana ? parseRubyNotation(rawFurigana, japanese) : null) ||
+        (japanese && reading ? alignFurigana(japanese, reading, compoundHints) : null);
+
+      if (ruby && (!reading || KANJI_CHAR_REGEX.test(reading))) {
+        reading = rubySegmentsToPlainReading(ruby);
+      }
+
       blurbs.push({
         orderIndex: blurbIndex++,
         japanese,
         ...(reading ? { reading } : {}),
+        ...(ruby ? { ruby } : {}),
         translation,
         notes,
         ...(box ? { box } : {}),
@@ -416,7 +445,7 @@ export function parseGeminiScanResponse(jsonText: string): ExtractedScanData {
     }
   }
 
-  // 2. Derive individual Kanji deterministically from ordered blurbs
+  // 3. Derive individual Kanji deterministically from ordered blurbs
   const orderedDialogueText = blurbs.map((b) => b.japanese).join('');
   let rawKanjiFallback = '';
   if (Array.isArray(parsed.kanji_in_order)) {
@@ -424,8 +453,7 @@ export function parseGeminiScanResponse(jsonText: string): ExtractedScanData {
   }
   const individual = extractKanji(orderedDialogueText || rawKanjiFallback);
 
-  // 3. Process compounds and sort deterministically by first appearance in orderedDialogueText
-  const rawCompounds = Array.isArray(parsed.compounds) ? parsed.compounds : [];
+  // 4. Process compounds and sort deterministically by first appearance in orderedDialogueText
   const compoundsMap: Record<
     string,
     ScannedCompoundItem & { firstPos: number; modelIndex: number }
@@ -760,7 +788,7 @@ export async function scanMangaText(
   const modeConfig = SCAN_MODE_CONFIGS[mode];
   const prompt =
     `Analyze this Japanese manga text in exact reading order:\n"""\n${text}\n"""\n` +
-    'Return "blurbs" (japanese, full hiragana reading with zero kanji/romaji, natural English translation, concise English literary/cultural notes in hiragana/kanji or "", [0,0,0,0] box) and ALL Kanji words sequentially in "compounds".';
+    'Return "blurbs" (japanese, inline 漢字[かんじ] furigana, full hiragana reading with zero kanji/romaji, natural English translation, concise English literary/cultural notes in hiragana/kanji or "", [0,0,0,0] box) and ALL Kanji words sequentially in "compounds".';
 
   try {
     return await callGeminiWithFallback(modeConfig.textModels, prompt, modeConfig, {

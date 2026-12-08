@@ -15,6 +15,7 @@ import { DialogueBlurb, ExtractedScanData, KanjiEntry, ScannedCompoundItem } fro
 import { lookupKanji } from '../services/dictionary';
 import { KanjiDetailModal } from './KanjiDetailModal';
 import { CopyChip } from './CopyChip';
+import { RubyText } from './RubyText';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import {
   getSavedViewMode,
@@ -219,8 +220,12 @@ export const ScanSummaryModal: React.FC<ScanSummaryModalProps> = ({
             ) : null}
           </View>
         </View>
-        <Text style={styles.blurbJapanese}>{blurb.japanese}</Text>
-        {blurb.reading ? <Text style={styles.blurbReading}>{blurb.reading}</Text> : null}
+        <RubyText
+          japanese={blurb.japanese}
+          reading={blurb.reading}
+          ruby={blurb.ruby}
+          compounds={scanData.compounds}
+        />
         <Text style={styles.blurbTranslation}>{blurb.translation}</Text>
         {blurb.notes ? (
           <View style={styles.blurbNotesBox}>
@@ -872,18 +877,6 @@ const styles = StyleSheet.create({
     color: '#8A8A9A',
     textTransform: 'uppercase',
     letterSpacing: 0.5,
-  },
-  blurbJapanese: {
-    fontSize: 16,
-    fontWeight: '700',
-    color: '#FFF',
-    lineHeight: 22,
-  },
-  blurbReading: {
-    fontSize: 13,
-    color: '#EB8F9B',
-    lineHeight: 19,
-    marginTop: -2,
   },
   blurbTranslation: {
     fontSize: 14,

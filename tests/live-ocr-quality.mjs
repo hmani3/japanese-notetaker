@@ -217,6 +217,28 @@ async function main() {
   const kanjiLeakedReadings = res.blurbs.filter((b) => /[\u4E00-\u9FAF\u3400-\u4DBF\uF900-\uFAFF]/.test(b.reading || ''));
   assert.equal(kanjiLeakedReadings.length, 0, `Kanji leaked into readings: ${JSON.stringify(kanjiLeakedReadings)}`);
 
+  for (const blurb of res.blurbs) {
+    assert.ok(
+      Array.isArray(blurb.ruby) && blurb.ruby.length > 0,
+      `Missing aligned ruby segments on blurb: ${blurb.japanese}`
+    );
+    assert.equal(
+      blurb.ruby.map((s) => s.text).join(''),
+      blurb.japanese,
+      `Ruby base text mismatch on blurb: ${blurb.japanese}`
+    );
+    for (const seg of blurb.ruby) {
+      if (/[\u4E00-\u9FAF\u3400-\u4DBF\uF900-\uFAFF]/.test(seg.text)) {
+        assert.ok(seg.reading && seg.reading.length > 0, `Kanji segment missing reading: ${seg.text}`);
+        assert.equal(
+          /[\u4E00-\u9FAF\u3400-\u4DBF\uF900-\uFAFF]|[A-Za-z]/.test(seg.reading),
+          false,
+          `Invalid characters in ruby reading ${seg.reading} for ${seg.text}`
+        );
+      }
+    }
+  }
+
   const romajiNotes = res.blurbs.filter((b) => ROMAJI_WORD.test(b.notes || ''));
   assert.equal(romajiNotes.length, 0, `Romaji leaked into notes: ${JSON.stringify(romajiNotes)}`);
 

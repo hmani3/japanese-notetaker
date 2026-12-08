@@ -88,6 +88,31 @@ describe('visionScanner parser & post-processing', () => {
     );
     assert.equal(filler.blurbs[0].notes, '');
   });
+
+  it('populates blurb.ruby from inline furigana, falls back to alignFurigana, and repairs Kanji in reading', () => {
+    const withFurigana = parseGeminiScanResponse(
+      makeValidPayload({
+        blurbs: [
+          {
+            japanese: '貴様、俺の書を開いたな！',
+            furigana: '貴様[きさま]、俺[おれ]の書[しょ]を開[ひら]いたな！',
+            reading: 'きさま、おれの書をひらいたな！', // Intentional leaked kanji 書
+            translation: 'You... you opened my book!',
+            notes: '',
+            box: [10, 20, 100, 200],
+          },
+        ],
+      })
+    );
+    assert.ok(withFurigana.blurbs[0].ruby);
+    assert.equal(withFurigana.blurbs[0].ruby!.map((s) => s.text).join(''), '貴様、俺の書を開いたな！');
+    assert.equal(withFurigana.blurbs[0].reading, 'きさま、おれのしょをひらいたな！');
+
+    const withoutFurigana = parseGeminiScanResponse(makeValidPayload());
+    assert.ok(withoutFurigana.blurbs[0].ruby);
+    assert.equal(withoutFurigana.blurbs[0].ruby![0].text, '貴様');
+    assert.equal(withoutFurigana.blurbs[0].ruby![0].reading, 'きさま');
+  });
 });
 
 describe('visionScanner paid -> free-tier fallback & robustness', () => {

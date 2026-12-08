@@ -450,12 +450,36 @@ async function main() {
     `);
     assert(thumbDims && Math.max(thumbDims.w, thumbDims.h) === 1024, `Expected 1024px preview thumbnail, got ${JSON.stringify(thumbDims)}`);
 
-    // Check CopyChip on Translation blurbs (pick the visible one inside active panel)
+    // Check CopyChip & aligned RubyText geometry on Translation blurbs
     await client.eval(`
       const transTab = Array.from(document.querySelectorAll('*')).filter(e => e.childElementCount === 0 && (e.textContent || '').trim().startsWith('Translation (')).pop();
       transTab.click();
     `);
     await waitUntil(() => client.eval(`return /bubble #1/i.test(document.body?.innerText || '');`), 'Translation tab active');
+    const rubyMetrics = await client.eval(`
+      const units = Array.from(document.querySelectorAll('[data-testid="ruby-unit"]')).filter(el => getComputedStyle(el).visibility !== 'hidden' && el.getBoundingClientRect().width > 0);
+      return units.slice(0, 6).map(unit => {
+        const rd = unit.querySelector('[data-testid="ruby-reading"]');
+        const bs = unit.querySelector('[data-testid="ruby-base"]');
+        if (!rd || !bs) return null;
+        const rRect = rd.getBoundingClientRect();
+        const bRect = bs.getBoundingClientRect();
+        const rCx = rRect.left + rRect.width / 2;
+        const bCx = bRect.left + bRect.width / 2;
+        return {
+          readingText: rd.textContent,
+          baseText: bs.textContent,
+          readingAboveBase: rRect.bottom <= bRect.top + 4,
+          centerDeltaX: Math.abs(rCx - bCx),
+        };
+      }).filter(Boolean);
+    `);
+    assert(rubyMetrics.length >= 2, `Expected rendered ruby units, got ${rubyMetrics.length}`);
+    for (const m of rubyMetrics) {
+      assert(m.readingAboveBase, `Ruby reading not directly above base: ${JSON.stringify(m)}`);
+      assert(m.centerDeltaX <= 12, `Ruby reading misaligned horizontally (${m.centerDeltaX}px): ${JSON.stringify(m)}`);
+    }
+    console.log('[E2E] Aligned RubyText geometry verified:', JSON.stringify(rubyMetrics.slice(0, 3)));
     await client.eval(`
       const copyBtn = Array.from(document.querySelectorAll('*')).find(
         e => e.childElementCount === 0 && e.textContent?.trim() === 'Copy' && getComputedStyle(e).visibility === 'visible' && e.getBoundingClientRect().width > 0
@@ -643,7 +667,46 @@ async function main() {
       const histTab = Array.from(document.querySelectorAll('#app-nav *')).filter(e => e.childElementCount === 0 && e.textContent?.trim() === 'History').pop();
       histTab.click();
     `);
-    await waitUntil(() => client.eval(`return /clear all history/i.test(document.body?.innerText || '');`), 'History tab active for clear');
+    await waitUntil(() => client.eval(`return /clear all history/i.test(document.body?.innerText || '');`), 'History tab active for legacy ruby & clear');
+
+    // Verify legacy History record without blurb.ruby still renders aligned ruby units retroactively
+    await client.eval(`
+      const raw = JSON.parse(localStorage.getItem('@manga_kanji_history_v1') || '[]');
+      for (const rec of raw) {
+        if (Array.isArray(rec.blurbs)) {
+          rec.blurbs = rec.blurbs.map(b => {
+            const copy = { ...b };
+            delete copy.ruby;
+            return copy;
+          });
+        }
+      }
+      localStorage.setItem('@manga_kanji_history_v1', JSON.stringify(raw));
+    `);
+    await client.send('Page.reload', { ignoreCache: true });
+    await waitUntil(() => client.eval(`return /scan manga page/i.test(document.body?.innerText || '');`), 'Reloaded after stripping ruby');
+    await client.eval(`
+      const histTab = Array.from(document.querySelectorAll('#app-nav *')).filter(e => e.childElementCount === 0 && e.textContent?.trim() === 'History').pop();
+      histTab.click();
+    `);
+    await waitUntil(() => client.eval(`return /clear all history/i.test(document.body?.innerText || '');`), 'History tab active after reload');
+    await client.eval(`
+      const els = Array.from(document.querySelectorAll('*')).filter(e => e.childElementCount === 0 && /unique\\)/i.test(e.textContent?.trim() || ''));
+      const statEl = els.find(e => e.offsetParent !== null || e.getBoundingClientRect().width > 0);
+      (statEl.closest('[tabindex]') || statEl).click();
+    `);
+    await waitUntil(() => client.eval(`return /delete scan/i.test(document.body?.innerText || '');`), 'Legacy history modal opened');
+    const legacyRubyCount = await client.eval(`
+      return Array.from(document.querySelectorAll('[data-testid="ruby-unit"]')).length;
+    `);
+    assert(legacyRubyCount >= 2, `Expected legacy history blurbs to align ruby dynamically, got ${legacyRubyCount}`);
+    console.log('[E2E] Legacy History blurb ruby fallback verified (units=' + legacyRubyCount + ')');
+    await client.eval(`
+      const closeBtn = Array.from(document.querySelectorAll('*')).filter(e => e.childElementCount === 0 && e.textContent?.trim() === 'Close').pop();
+      closeBtn.click();
+    `);
+    await waitUntil(() => client.eval(`return !/delete scan/i.test(document.body?.innerText || '');`), 'Legacy history modal closed');
+
     await client.eval(`
       const clearBtn = Array.from(document.querySelectorAll('*')).filter(e => e.childElementCount === 0 && e.textContent?.trim() === 'Clear All History').pop();
       clearBtn.click();

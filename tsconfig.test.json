@@ -19,6 +19,7 @@
     "src/services/**/*.ts",
     "src/utils/kanaSearch.ts",
     "src/utils/scrollMemory.ts",
+    "src/utils/furigana.ts",
     "tests/**/*.ts"
   ]
 }

@@ -41,11 +41,19 @@ export interface ScannedCompoundItem {
   orderIndex: number;
 }
 
+export interface RubySegment {
+  text: string;
+  /** Contextual hiragana furigana aligned directly above `text` when `text` contains Kanji */
+  reading?: string;
+}
+
 export interface DialogueBlurb {
   orderIndex: number;
   japanese: string;
   /** Full sentence written in hiragana/katakana (all kanji converted to contextual readings) */
   reading?: string;
+  /** Inline aligned ruby segments for rendering furigana directly above each Kanji */
+  ruby?: RubySegment[];
   translation: string;
   notes: string;
   /** Normalized bounding box [ymin, xmin, ymax, xmax] on a 0-1000 scale */
