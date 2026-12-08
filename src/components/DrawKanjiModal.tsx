@@ -1,7 +1,6 @@
 import React, { ComponentRef, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Dimensions,
   Modal,
   PanResponder,
   PanResponderInstance,
@@ -11,6 +10,7 @@ import {
   Text,
   TouchableOpacity,
   TouchableWithoutFeedback,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import Svg, { Line, Path } from 'react-native-svg';
@@ -18,10 +18,6 @@ import { recognizeKanjiDrawing, Stroke } from '../services/handwritingRecognizer
 import { scheduleRestoreOffset, setSavedScrollOffset } from '../utils/scrollMemory';
 
 const DRAW_CANDIDATES_SCROLL_KEY = 'draw-kanji:candidates-x';
-
-const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
-const CANVAS_SIZE = Math.min(SCREEN_WIDTH - 64, 260);
-const SHEET_HEIGHT = Math.min(Math.max(SCREEN_HEIGHT * 0.65, 490), 520);
 
 interface DrawKanjiModalProps {
   visible: boolean;
@@ -38,6 +34,10 @@ export const DrawKanjiModal: React.FC<DrawKanjiModalProps> = ({
   onApplyResemblanceOrder,
   onClose,
 }) => {
+  const { width: screenWidth, height: screenHeight } = useWindowDimensions();
+  const canvasSize = Math.min(screenWidth - 64, 260);
+  const sheetHeight = Math.min(Math.max(screenHeight * 0.65, 490), 520);
+
   const [strokes, setStrokes] = useState<Stroke[]>([]);
   const [currentStroke, setCurrentStroke] = useState<Stroke>([]);
   const [candidates, setCandidates] = useState<string[]>([]);
@@ -46,7 +46,13 @@ export const DrawKanjiModal: React.FC<DrawKanjiModalProps> = ({
 
   const strokesRef = useRef<Stroke[]>([]);
   const currentStrokeRef = useRef<Stroke>([]);
+  const recognitionSeqRef = useRef(0);
+  const canvasSizeRef = useRef(canvasSize);
   const candidatesScrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+
+  useEffect(() => {
+    canvasSizeRef.current = canvasSize;
+  }, [canvasSize]);
 
   useEffect(() => {
     if (visible && candidates.length > 0) {
@@ -57,18 +63,26 @@ export const DrawKanjiModal: React.FC<DrawKanjiModalProps> = ({
   }, [visible, candidates.length]);
 
   const runRecognition = async (currentStrokes: Stroke[]) => {
+    const reqId = ++recognitionSeqRef.current;
     if (currentStrokes.length === 0) {
       setCandidates([]);
+      setIsRecognizing(false);
       return;
     }
     setIsRecognizing(true);
     try {
-      const results = await recognizeKanjiDrawing(currentStrokes, CANVAS_SIZE);
-      setCandidates(results);
+      const results = await recognizeKanjiDrawing(currentStrokes, canvasSizeRef.current);
+      if (recognitionSeqRef.current === reqId) {
+        setCandidates(results);
+      }
     } catch {
-      setCandidates([]);
+      if (recognitionSeqRef.current === reqId) {
+        setCandidates([]);
+      }
     } finally {
-      setIsRecognizing(false);
+      if (recognitionSeqRef.current === reqId) {
+        setIsRecognizing(false);
+      }
     }
   };
 
@@ -104,11 +118,13 @@ export const DrawKanjiModal: React.FC<DrawKanjiModalProps> = ({
   }, []);
 
   const handleClear = () => {
+    recognitionSeqRef.current += 1;
     strokesRef.current = [];
     currentStrokeRef.current = [];
     setStrokes([]);
     setCurrentStroke([]);
     setCandidates([]);
+    setIsRecognizing(false);
     setSavedScrollOffset(DRAW_CANDIDATES_SCROLL_KEY, 0);
   };
 
@@ -145,6 +161,7 @@ export const DrawKanjiModal: React.FC<DrawKanjiModalProps> = ({
         <View
           style={[
             styles.sheet,
+            { height: sheetHeight },
             Platform.OS === 'web' ? ({ touchAction: 'manipulation' } as any) : null,
           ]}
         >
@@ -166,7 +183,7 @@ export const DrawKanjiModal: React.FC<DrawKanjiModalProps> = ({
               {...(panResponder?.panHandlers || {})}
               style={[
                 styles.canvasBox,
-                { width: CANVAS_SIZE, height: CANVAS_SIZE },
+                { width: canvasSize, height: canvasSize },
                 Platform.OS === 'web'
                   ? ({
                       touchAction: 'none',
@@ -179,25 +196,25 @@ export const DrawKanjiModal: React.FC<DrawKanjiModalProps> = ({
             >
               <Svg
                 pointerEvents="none"
-                width={CANVAS_SIZE}
-                height={CANVAS_SIZE}
+                width={canvasSize}
+                height={canvasSize}
                 style={StyleSheet.absoluteFill}
               >
                 {/* Center crosshair practice guides */}
                 <Line
                   x1={0}
-                  y1={CANVAS_SIZE / 2}
-                  x2={CANVAS_SIZE}
-                  y2={CANVAS_SIZE / 2}
+                  y1={canvasSize / 2}
+                  x2={canvasSize}
+                  y2={canvasSize / 2}
                   stroke="#262632"
                   strokeWidth={1}
                   strokeDasharray="4,4"
                 />
                 <Line
-                  x1={CANVAS_SIZE / 2}
+                  x1={canvasSize / 2}
                   y1={0}
-                  x2={CANVAS_SIZE / 2}
-                  y2={CANVAS_SIZE}
+                  x2={canvasSize / 2}
+                  y2={canvasSize}
                   stroke="#262632"
                   strokeWidth={1}
                   strokeDasharray="4,4"
@@ -316,8 +333,10 @@ export const DrawKanjiModal: React.FC<DrawKanjiModalProps> = ({
             ) : (
               <View style={styles.candidatesPlaceholder}>
                 <Text style={styles.hintText}>
-                  {strokes.length > 0
+                  {isRecognizing
                     ? 'Analyzing drawing...'
+                    : strokes.length > 0
+                    ? 'No matches found. Try redrawing.'
                     : 'Draw with your finger in the square above.'}
                 </Text>
               </View>
@@ -371,7 +390,6 @@ const styles = StyleSheet.create({
     backgroundColor: '#16161A',
     borderTopLeftRadius: 14,
     borderTopRightRadius: 14,
-    height: SHEET_HEIGHT,
     paddingTop: 14,
     paddingHorizontal: 16,
     paddingBottom: 20,

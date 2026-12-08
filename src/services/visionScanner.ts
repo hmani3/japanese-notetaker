@@ -1,13 +1,78 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { DialogueBlurb, ExtractedScanData, ScanMode, ScannedCompoundItem } from '../types';
+import { lookupKanji } from './dictionary';
 import { extractKanji } from './kanjiExtractor';
+import { katakanaToHiragana } from '../utils/kanaSearch';
 
 const API_KEY_STORAGE = '@manga_kanji_gemini_key';
 const DEFAULT_KEY = process.env.EXPO_PUBLIC_GEMINI_API_KEY || '';
-const FAST_TIMEOUT_MS = 12000;
-const FAST_FALLBACK_TIMEOUT_MS = 14000;
-const ACCURATE_TIMEOUT_MS = 22000;
-const ACCURATE_FALLBACK_TIMEOUT_MS = 16000;
+const FAST_TEXT_TIMEOUT_MS = 12000;
+const UNAVAILABLE_MODEL_TTL_MS = 10 * 60 * 1000;
+
+type ThinkingLevel = 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH';
+type MediaResolutionLevel = 'MEDIA_RESOLUTION_HIGH' | 'MEDIA_RESOLUTION_ULTRA_HIGH';
+
+interface ScanModeConfig {
+  imageModels: string[];
+  textModels: string[];
+  mediaResolution: MediaResolutionLevel;
+  systemInstruction: string;
+  imagePrompt: string;
+  thinkingByPrefix: { prefix: string; level: ThinkingLevel }[];
+  timeoutsByPrefix: { prefix: string; timeoutMs: number }[];
+  defaultTimeoutMs: number;
+}
+
+const unavailableModelsByKey = new Map<string, Map<string, number>>();
+
+function getKeyFingerprint(apiKey: string): string {
+  return `${apiKey.slice(0, 8)}:${apiKey.slice(-4)}:${apiKey.length}`;
+}
+
+/**
+ * Clears cached paid-tier quota availability entries (e.g. after saving a new key).
+ */
+export function resetModelAvailabilityCache(): void {
+  unavailableModelsByKey.clear();
+}
+
+/**
+ * Returns true when an API response indicates a model is unavailable or has zero free-tier quota
+ * (e.g. paid-only models like Gemini 4 Neon when billing/credits are not linked).
+ */
+export function isPaidTierQuotaZeroError(status: number, message: string): boolean {
+  return status === 404 || (status === 429 && /limit:\s*0/i.test(message));
+}
+
+function getAvailableModels(apiKey: string, models: string[], now: number = Date.now()): string[] {
+  const fp = getKeyFingerprint(apiKey);
+  const keyMap = unavailableModelsByKey.get(fp);
+  if (!keyMap) return models;
+
+  for (const [model, expiresAt] of Array.from(keyMap.entries())) {
+    if (expiresAt <= now) {
+      keyMap.delete(model);
+    }
+  }
+
+  const filtered = models.filter((m) => (keyMap.get(m) ?? 0) <= now);
+  if (filtered.length > 0) {
+    return filtered;
+  }
+
+  keyMap.clear();
+  return models;
+}
+
+function markModelUnavailable(apiKey: string, model: string, now: number = Date.now()): void {
+  const fp = getKeyFingerprint(apiKey);
+  let keyMap = unavailableModelsByKey.get(fp);
+  if (!keyMap) {
+    keyMap = new Map<string, number>();
+    unavailableModelsByKey.set(fp, keyMap);
+  }
+  keyMap.set(model, now + UNAVAILABLE_MODEL_TTL_MS);
+}
 
 export async function getApiKey(): Promise<string> {
   const custom = await AsyncStorage.getItem(API_KEY_STORAGE);
@@ -20,6 +85,7 @@ export async function getApiKey(): Promise<string> {
 
 export async function setApiKey(key: string): Promise<void> {
   await AsyncStorage.setItem(API_KEY_STORAGE, key.trim());
+  resetModelAvailabilityCache();
 }
 
 const SCAN_RESPONSE_SCHEMA = {
@@ -86,81 +152,96 @@ const SYSTEM_INSTRUCTION =
 
 const SYSTEM_INSTRUCTION_ACCURATE =
   'You are an expert Japanese manga OCR engine and literary translator.\n' +
-  '1. READING ORDER (CRITICAL): Carefully inspect panel gutters and read strictly top-right -> left across row -> top-to-bottom down the page. Inside each panel, read speech/narration bubbles rightmost -> leftmost. Inside each vertical bubble, read columns rightmost -> leftmost, top -> bottom. Ignore tiny ruby furigana alongside kanji and pure kana SFX.\n' +
-  '2. SENTENCE READINGS: For every blurb, write "reading" as the full sentence converted cleanly into hiragana (keep katakana loanwords and punctuation; add natural word/phrase spaces; ZERO kanji and ZERO romaji).\n' +
-  '3. COMPLETE COMPOUNDS COVERAGE: Walk sequentially from the first character of blurb #1 through the last blurb and extract EVERY word containing at least one Kanji—all 2+ kanji jukugo, kanji+okurigana verbs/adjectives, names, and standalone 1-kanji words—without skipping any Kanji. Double-check every Kanji in "blurbs" appears in "compounds" in exact reading order.\n' +
-  '4. TRANSLATOR NUANCE NOTES: Write "notes" strictly in ENGLISH like a concise editorial translator footnote whenever there is genuine Japanese register/pronoun nuance (e.g., おれ, おまえ, きさま), sentence-ending particle tone (e.g., 〜ぞ, 〜とはな), dialect, archaic/classical grammar, idiom, wordplay, or cultural/literary context. Cite ALL Japanese terms strictly in hiragana/kanji—NEVER romaji. Return "" only for bare interjections or completely neutral fragments.';
+  '1. READING ORDER & BOUNDARIES (CRITICAL): Divide the page by visible panel borders/gutters into horizontal rows top -> bottom, and read panels rightmost -> leftmost across each row. Always finish EVERY speech/thought/narration bubble inside the current panel frame (rightmost -> leftmost, top -> bottom within that panel) BEFORE crossing the gutter into the next panel to the left. Inside each vertical bubble, read columns rightmost -> leftmost, top -> bottom. Keep separate bubbles separate—never merge two speakers. Ignore tiny ruby furigana alongside kanji and background kana SFX.\n' +
+  '2. EXACT TRANSCRIPTION & SENTENCE READINGS: Transcribe every character faithfully including punctuation (…, ！, ？). For every blurb, write "reading" as the complete sentence in hiragana matching exact contextual pronunciations (keep katakana loanwords and punctuation; add natural word/phrase spaces; ZERO kanji characters and ZERO romaji).\n' +
+  '3. COMPLETE COMPOUNDS COVERAGE: Walk sequentially from the first character of blurb #1 through the last blurb and extract EVERY word containing at least one Kanji—all 2+ kanji jukugo, kanji+okurigana verbs/adjectives/adverbs, proper names, and standalone 1-kanji nouns/pronouns/verbs (e.g. 俺, 書, 本)—without skipping a single Kanji. Double-check that EVERY Kanji appearing in "blurbs" is covered in "compounds" in exact reading order.\n' +
+  '4. TRANSLATOR NUANCE NOTES: Write "notes" strictly in natural ENGLISH like a concise editorial translator footnote whenever there is genuine Japanese register/pronoun nuance (e.g., おれ, きさま), sentence-ending particle tone (e.g., 〜ぞ, 〜な, 〜だろ), dialect, archaic/classical grammar, proverb/idiom, wordplay, or cultural context. Cite ALL Japanese terms strictly in hiragana/kanji—NEVER romaji. Return "" only for bare interjections or completely neutral fragments.';
 
 const IMAGE_PROMPT =
   'Read every bubble on this manga page in strict R->L, top->bottom panel order. Return "blurbs" (japanese, full hiragana reading with zero kanji/romaji, natural English translation, concise English literary/cultural notes with hiragana/kanji citations or "", and [ymin, xmin, ymax, xmax] box) and extract ALL Kanji words/compounds sequentially into "compounds".';
 
 const IMAGE_PROMPT_ACCURATE =
-  'Carefully inspect all panels and vertical/horizontal bubbles in strict R->L, top->bottom order (ignoring small ruby furigana). Return "blurbs" (japanese, full hiragana reading with zero kanji/romaji, natural English translation, insightful English translator notes with hiragana/kanji examples whenever nuance/register exists or "", and [ymin, xmin, ymax, xmax] box) and extract EVERY Kanji word/compound sequentially into "compounds".';
+  'Carefully inspect all panel borders, gutters, and vertical/horizontal speech bubbles in strict R->L, top->bottom manga order (ignoring small ruby furigana and background SFX, keeping separate bubbles separate). Return "blurbs" (exact japanese, complete hiragana reading with zero kanji/romaji, natural English translation matching speaker tone, insightful English translator notes with hiragana/kanji citations whenever nuance/idiom/register exists or "", and [ymin, xmin, ymax, xmax] box) and extract EVERY Kanji word, verb, adjective, and standalone Kanji word sequentially into "compounds".';
 
+const NOTE_PREFIX_REGEX = /^(?:translator(?:'s)?\s+note|note|nuance|context)\s*[:：\-]\s*/i;
 const FILLER_NOTE_REGEX =
-  /^(none\.?|n\/a\.?|null|straightforward( everyday japanese)?\.?|there are )?(no (special |notable |specific |particular )?(japanese )?(linguistic|literary|cultural )?nuances?( or cultural context)?( in this line| detected| found| provided| needed| here)?\.?|nothing (notable|special)\.?|-|—)$/i;
+  /^(?:none\.?|n\/a\.?|null|straightforward(?: everyday japanese)?\.?|there are )?(?:no (?:special |notable |specific |particular )?(?:japanese )?(?:(?:linguistic|literary|cultural|regional|register)(?: (?:or|and) (?:linguistic|literary|cultural|regional|register))* )?nuances?(?: or (?:cultural )?context)?(?: in this line| detected| found| provided| needed| here)?\.?|nothing (?:notable|special)\.?|-|—)$/i;
 
 const KANJI_CHAR_REGEX = /[\u4E00-\u9FAF\u3400-\u4DBF\uF900-\uFAFF]/;
 const KANJI_SEQUENCE_REGEX = /[\u4E00-\u9FAF\u3400-\u4DBF\uF900-\uFAFF]+/;
+const KANJI_RUNS_GLOBAL_REGEX = /[\u4E00-\u9FAF\u3400-\u4DBF\uF900-\uFAFF]+/g;
 const HIRAGANA_CHAR_REGEX = /[\u3041-\u3096]/;
 
-interface ScanModeConfig {
-  imageModels: string[];
-  textModels: string[];
-  systemInstruction: string;
-  imagePrompt: string;
-  thinkingByPrefix: { prefix: string; level: 'MINIMAL' | 'LOW' | 'MEDIUM' }[];
-  defaultTimeoutMs: number;
-  slowFallbackTimeoutMs: number;
-}
-
-const SCAN_MODE_CONFIGS: Record<ScanMode, ScanModeConfig> = {
+export const SCAN_MODE_CONFIGS: Record<ScanMode, ScanModeConfig> = {
   fast: {
     imageModels: [
+      'gemini-4-neon',
+      'gemini-4-hydrogen',
+      'gemini-3.5-flash',
       'gemini-3-flash-preview',
       'gemini-3.5-flash-lite',
-      'gemini-3.1-flash-lite',
-      'gemini-3.6-flash',
     ],
-    textModels: ['gemini-3-flash-preview', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'],
+    textModels: [
+      'gemini-4-neon',
+      'gemini-4-hydrogen',
+      'gemini-3.5-flash',
+      'gemini-3-flash-preview',
+      'gemini-3.5-flash-lite',
+    ],
+    mediaResolution: 'MEDIA_RESOLUTION_HIGH',
     systemInstruction: SYSTEM_INSTRUCTION,
     imagePrompt: IMAGE_PROMPT,
     thinkingByPrefix: [
-      { prefix: 'gemini-3-flash-preview', level: 'MINIMAL' },
-      { prefix: 'gemini-3.6-flash', level: 'MINIMAL' },
+      { prefix: 'gemini-4-neon', level: 'LOW' },
+      { prefix: 'gemini-4-hydrogen', level: 'LOW' },
       { prefix: 'gemini-3.5-flash-lite', level: 'LOW' },
-      { prefix: 'gemini-3.1-flash-lite', level: 'LOW' },
-      { prefix: 'gemini-3.8-flash', level: 'LOW' },
+      { prefix: 'gemini-3.5-flash', level: 'LOW' },
+      { prefix: 'gemini-3-flash-preview', level: 'MINIMAL' },
     ],
-    defaultTimeoutMs: FAST_TIMEOUT_MS,
-    slowFallbackTimeoutMs: FAST_FALLBACK_TIMEOUT_MS,
+    timeoutsByPrefix: [],
+    defaultTimeoutMs: 14000,
   },
   accurate: {
     imageModels: [
-      'gemini-3.5-flash-lite',
+      'gemini-4-neon',
+      'gemini-4-hydrogen',
+      'gemini-3.8-flash',
+      'gemini-3.5-flash',
       'gemini-3-flash-preview',
-      'gemini-3.1-flash-lite',
-      'gemini-3.6-flash',
     ],
-    textModels: ['gemini-3.5-flash-lite', 'gemini-3-flash-preview', 'gemini-3.1-flash-lite'],
+    textModels: [
+      'gemini-4-neon',
+      'gemini-4-hydrogen',
+      'gemini-3.8-flash',
+      'gemini-3.5-flash',
+      'gemini-3-flash-preview',
+    ],
+    mediaResolution: 'MEDIA_RESOLUTION_ULTRA_HIGH',
     systemInstruction: SYSTEM_INSTRUCTION_ACCURATE,
     imagePrompt: IMAGE_PROMPT_ACCURATE,
     thinkingByPrefix: [
-      { prefix: 'gemini-3.5-flash-lite', level: 'MEDIUM' },
-      { prefix: 'gemini-3-flash-preview', level: 'LOW' },
-      { prefix: 'gemini-3.1-flash-lite', level: 'MEDIUM' },
-      { prefix: 'gemini-3.6-flash', level: 'MINIMAL' },
+      { prefix: 'gemini-4-neon', level: 'MEDIUM' },
+      { prefix: 'gemini-4-hydrogen', level: 'MEDIUM' },
       { prefix: 'gemini-3.8-flash', level: 'LOW' },
+      { prefix: 'gemini-3.5-flash-lite', level: 'MEDIUM' },
+      { prefix: 'gemini-3.5-flash', level: 'LOW' },
+      { prefix: 'gemini-3-flash-preview', level: 'LOW' },
     ],
-    defaultTimeoutMs: ACCURATE_TIMEOUT_MS,
-    slowFallbackTimeoutMs: ACCURATE_FALLBACK_TIMEOUT_MS,
+    timeoutsByPrefix: [
+      { prefix: 'gemini-4-neon', timeoutMs: 28000 },
+      { prefix: 'gemini-4-hydrogen', timeoutMs: 22000 },
+      { prefix: 'gemini-3.8-flash', timeoutMs: 22000 },
+      { prefix: 'gemini-3.5-flash', timeoutMs: 18000 },
+      { prefix: 'gemini-3-flash-preview', timeoutMs: 16000 },
+    ],
+    defaultTimeoutMs: 22000,
   },
 };
 
 async function fetchWithTimeout(
   url: string,
   options: RequestInit,
-  timeoutMs: number = FAST_TIMEOUT_MS
+  timeoutMs: number = 14000
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -189,7 +270,7 @@ function countOccurrences(haystack: string, needle: string): number {
 /**
  * Counts standalone occurrences of a 1-kanji word without matching inside multi-kanji compounds.
  */
-function countStandaloneKanjiOccurrences(orderedText: string, char: string): number {
+export function countStandaloneKanjiOccurrences(orderedText: string, char: string): number {
   if (!orderedText || char.length !== 1) return 0;
   let count = 0;
   let pos = 0;
@@ -204,7 +285,7 @@ function countStandaloneKanjiOccurrences(orderedText: string, char: string): num
   return count;
 }
 
-function findPositionInDialogue(orderedText: string, word: string): number {
+export function findPositionInDialogue(orderedText: string, word: string): number {
   if (!orderedText || !word) return Number.MAX_SAFE_INTEGER;
   const exact = orderedText.indexOf(word);
   if (exact !== -1) return exact;
@@ -236,22 +317,68 @@ function findPositionInDialogue(orderedText: string, word: string): number {
   return Number.MAX_SAFE_INTEGER;
 }
 
-function parseGeminiScanResponse(jsonText: string): ExtractedScanData {
-  let parsed: any = {};
-  try {
-    parsed = JSON.parse(jsonText);
-  } catch {
-    const match =
-      jsonText.match(/```json\s*([\s\S]*?)\s*```/) ||
-      jsonText.match(/```\s*([\s\S]*?)\s*```/);
-    if (match) {
-      try {
-        parsed = JSON.parse(match[1]);
-      } catch {
-        parsed = {};
+function cleanDictionaryReading(raw: string): string {
+  return katakanaToHiragana(raw.replace(/[.\-]/g, '').trim());
+}
+
+function buildBackfillCompoundMetadata(run: string): { reading: string; meaning: string } {
+  if (run.length === 1) {
+    const details = lookupKanji(run);
+    const firstReading = details.kunyomi[0] || details.onyomi[0] || '';
+    const reading = firstReading ? cleanDictionaryReading(firstReading) : '—';
+    const meaning = details.meanings.slice(0, 2).join(', ') || 'No definition';
+    return { reading: reading || '—', meaning };
+  }
+
+  const charReadings: string[] = [];
+  let allResolved = true;
+  for (const ch of run) {
+    const details = lookupKanji(ch);
+    const raw = details.onyomi[0] || details.kunyomi[0] || '';
+    const cleaned = raw ? cleanDictionaryReading(raw) : '';
+    if (!cleaned) {
+      allResolved = false;
+      break;
+    }
+    charReadings.push(cleaned);
+  }
+
+  return {
+    reading: allResolved && charReadings.length > 0 ? charReadings.join('') : '—',
+    meaning: 'Compound word',
+  };
+}
+
+function parseJsonObjectStrict(jsonText: string): Record<string, any> {
+  const candidates: string[] = [jsonText];
+  const fenced =
+    jsonText.match(/```json\s*([\s\S]*?)\s*```/i) ||
+    jsonText.match(/```\s*([\s\S]*?)\s*```/);
+  if (fenced?.[1]) {
+    candidates.push(fenced[1]);
+  }
+  const firstBrace = jsonText.indexOf('{');
+  const lastBrace = jsonText.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    candidates.push(jsonText.slice(firstBrace, lastBrace + 1));
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, any>;
       }
+    } catch {
+      // Try next JSON extraction candidate
     }
   }
+
+  throw new Error('Malformed JSON response from scan model.');
+}
+
+export function parseGeminiScanResponse(jsonText: string): ExtractedScanData {
+  const parsed = parseJsonObjectStrict(jsonText);
 
   // 1. Process blurbs first (canonical R->L, top-to-bottom order)
   const rawBlurbs = Array.isArray(parsed.blurbs) ? parsed.blurbs : [];
@@ -263,8 +390,11 @@ function parseGeminiScanResponse(jsonText: string): ExtractedScanData {
     const japanese = String(item.japanese || item.text || item.original || '').trim();
     const reading = String(item.reading || item.hiragana || '').trim();
     const translation = String(item.translation || item.english || '').trim();
-    const rawNotes = String(item.notes || item.explanation || item.subtleties || '').trim();
-    const notes = FILLER_NOTE_REGEX.test(rawNotes) ? '' : rawNotes;
+    const strippedNotes = String(item.notes || item.explanation || item.subtleties || '')
+      .trim()
+      .replace(NOTE_PREFIX_REGEX, '')
+      .trim();
+    const notes = FILLER_NOTE_REGEX.test(strippedNotes) ? '' : strippedNotes;
 
     let box: [number, number, number, number] | undefined;
     if (Array.isArray(item.box) && item.box.length === 4) {
@@ -300,6 +430,7 @@ function parseGeminiScanResponse(jsonText: string): ExtractedScanData {
     string,
     ScannedCompoundItem & { firstPos: number; modelIndex: number }
   > = {};
+  const coveredKanji = new Set<string>();
   let modelOrder = 0;
 
   for (const item of rawCompounds) {
@@ -311,6 +442,12 @@ function parseGeminiScanResponse(jsonText: string): ExtractedScanData {
 
     const reading = String(item.reading || item.hiragana || '').trim();
     const meaning = String(item.meaning || '').trim();
+
+    for (const ch of word) {
+      if (isKanjiChar(ch)) {
+        coveredKanji.add(ch);
+      }
+    }
 
     if (compoundsMap[word]) {
       compoundsMap[word].countOnPage += 1;
@@ -330,6 +467,44 @@ function parseGeminiScanResponse(jsonText: string): ExtractedScanData {
         firstPos,
         modelIndex: modelOrder++,
       };
+    }
+  }
+
+  // 4. Deterministic KANJIDIC backfill for any Kanji run in blurbs missed in compounds
+  if (orderedDialogueText) {
+    const runs = orderedDialogueText.match(KANJI_RUNS_GLOBAL_REGEX) || [];
+    for (const run of runs) {
+      let anyCovered = false;
+      for (const ch of run) {
+        if (coveredKanji.has(ch)) {
+          anyCovered = true;
+          break;
+        }
+      }
+      if (anyCovered || compoundsMap[run]) {
+        continue;
+      }
+
+      const meta = buildBackfillCompoundMetadata(run);
+      const textCount =
+        run.length >= 2
+          ? countOccurrences(orderedDialogueText, run)
+          : countStandaloneKanjiOccurrences(orderedDialogueText, run);
+
+      compoundsMap[run] = {
+        compound: run,
+        reading: meta.reading,
+        meaning: meta.meaning,
+        countOnPage: textCount > 0 ? textCount : 1,
+        orderIndex: modelOrder,
+        firstPos: findPositionInDialogue(orderedDialogueText, run),
+        modelIndex: modelOrder++,
+      };
+      for (const ch of run) {
+        if (isKanjiChar(ch)) {
+          coveredKanji.add(ch);
+        }
+      }
     }
   }
 
@@ -369,71 +544,140 @@ function buildGenerationConfig(model: string, modeConfig: ScanModeConfig) {
   return config;
 }
 
-function getTimeoutForModel(model: string, modeConfig: ScanModeConfig): number {
-  return model.startsWith('gemini-3.6-flash')
-    ? modeConfig.slowFallbackTimeoutMs
-    : modeConfig.defaultTimeoutMs;
+function getTimeoutForModel(
+  model: string,
+  modeConfig: ScanModeConfig,
+  timeoutOverrideMs?: number
+): number {
+  if (typeof timeoutOverrideMs === 'number' && timeoutOverrideMs > 0) {
+    return timeoutOverrideMs;
+  }
+  const match = modeConfig.timeoutsByPrefix.find((entry) => model.startsWith(entry.prefix));
+  return match ? match.timeoutMs : modeConfig.defaultTimeoutMs;
+}
+
+interface ImagePayload {
+  base64: string;
+  mimeType: string;
+}
+
+function buildUserParts(
+  promptText: string,
+  imageInput: ImagePayload | undefined,
+  includeMediaResolution: boolean,
+  mediaResolution: MediaResolutionLevel
+): any[] {
+  if (!imageInput) {
+    return [{ text: promptText }];
+  }
+  const imagePart: Record<string, any> = {
+    inlineData: {
+      mimeType: imageInput.mimeType,
+      data: imageInput.base64,
+    },
+  };
+  if (includeMediaResolution) {
+    imagePart.mediaResolution = { level: mediaResolution };
+  }
+  return [imagePart, { text: promptText }];
 }
 
 async function callGeminiWithFallback(
   models: string[],
-  userParts: any[],
-  modeConfig: ScanModeConfig
+  promptText: string,
+  modeConfig: ScanModeConfig,
+  options?: {
+    imageInput?: ImagePayload;
+    timeoutOverrideMs?: number;
+  }
 ): Promise<ExtractedScanData> {
   const apiKey = await getApiKey();
-  let lastError: any = null;
+  const candidateModels = getAvailableModels(apiKey, models);
+  const imageInput = options?.imageInput;
 
-  for (const model of models) {
-    const timeoutMs = getTimeoutForModel(model, modeConfig);
-    try {
-      const body = {
-        systemInstruction: {
-          parts: [{ text: modeConfig.systemInstruction }],
-        },
-        contents: [
-          {
-            role: 'user',
-            parts: userParts,
+  let lastRealError: any = null;
+  let lastPaidQuotaError: any = null;
+  let emptyCandidate: ExtractedScanData | null = null;
+
+  for (let i = 0; i < candidateModels.length; i++) {
+    const model = candidateModels[i];
+    const timeoutMs = getTimeoutForModel(model, modeConfig, options?.timeoutOverrideMs);
+    let includeMediaResolution = Boolean(imageInput);
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const body = {
+          systemInstruction: {
+            parts: [{ text: modeConfig.systemInstruction }],
           },
-        ],
-        generationConfig: buildGenerationConfig(model, modeConfig),
-      };
+          contents: [
+            {
+              role: 'user',
+              parts: buildUserParts(
+                promptText,
+                imageInput,
+                includeMediaResolution,
+                modeConfig.mediaResolution
+              ),
+            },
+          ],
+          generationConfig: buildGenerationConfig(model, modeConfig),
+        };
 
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-      const response = await fetchWithTimeout(
-        endpoint,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        },
-        timeoutMs
-      );
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+        const response = await fetchWithTimeout(
+          endpoint,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          },
+          timeoutMs
+        );
 
-      if (response.ok) {
-        const json = await response.json();
-        const candidate = json?.candidates?.[0];
-        const finishReason = candidate?.finishReason;
+        if (response.ok) {
+          const json = await response.json();
+          const candidate = json?.candidates?.[0];
+          const finishReason = candidate?.finishReason;
 
-        if (
-          finishReason === 'SAFETY' ||
-          finishReason === 'PROHIBITED_CONTENT' ||
-          finishReason === 'BLOCKLIST'
-        ) {
-          throw new Error('This page triggered the AI safety filter and could not be read.');
+          if (
+            finishReason === 'SAFETY' ||
+            finishReason === 'PROHIBITED_CONTENT' ||
+            finishReason === 'BLOCKLIST'
+          ) {
+            throw new Error('This page triggered the AI safety filter and could not be read.');
+          }
+
+          const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+          const text = parts
+            .filter((p: any) => typeof p?.text === 'string' && !p?.thought)
+            .map((p: any) => p.text)
+            .join('')
+            .trim();
+
+          if (!text || (finishReason && finishReason !== 'STOP')) {
+            throw new Error(`Model ${model} returned an incomplete response.`);
+          }
+
+          const parsed = parseGeminiScanResponse(text);
+          if (
+            imageInput &&
+            parsed.blurbs.length === 0 &&
+            parsed.compounds.length === 0 &&
+            i < candidateModels.length - 1
+          ) {
+            if (!emptyCandidate) {
+              emptyCandidate = parsed;
+            }
+            lastRealError = new Error(`Model ${model} found no dialogue on this image.`);
+            break;
+          }
+
+          return parsed;
         }
 
-        const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
-        const text =
-          parts.find((p: any) => typeof p?.text === 'string' && !p?.thought)?.text || '';
-        if (!text || (finishReason && finishReason !== 'STOP')) {
-          throw new Error(`Model ${model} returned an incomplete response.`);
-        }
-        return parseGeminiScanResponse(text);
-      } else {
         const errJson = await response.json().catch(() => null);
         const msg = errJson?.error?.message || `Status ${response.status}`;
-        lastError = new Error(msg);
 
         if (
           response.status === 401 ||
@@ -442,53 +686,68 @@ async function callGeminiWithFallback(
         ) {
           throw new Error('Invalid or unauthorized Gemini API key. Check your key in "Key".');
         }
-        if (response.status === 429) {
-          lastError = new Error('Free-tier rate limit reached. Wait a few seconds and try again.');
-        } else if (response.status === 503) {
-          lastError = new Error('Gemini servers are busy right now. Please try again shortly.');
-        }
-      }
-    } catch (err: any) {
-      if (err?.name === 'AbortError') {
-        lastError = new Error(
-          `Scan timed out (>${Math.round(timeoutMs / 1000)}s). Try cropping closer or checking connection.`
-        );
-      } else {
-        lastError = err;
+
         if (
-          err?.message?.includes('API key') ||
-          err?.message?.includes('safety filter')
+          includeMediaResolution &&
+          response.status === 400 &&
+          /media.?resolution/i.test(msg)
         ) {
-          throw err;
+          includeMediaResolution = false;
+          continue;
         }
+
+        if (isPaidTierQuotaZeroError(response.status, msg)) {
+          markModelUnavailable(apiKey, model);
+          lastPaidQuotaError = new Error(msg);
+          break;
+        }
+
+        if (response.status === 429) {
+          lastRealError = new Error('Free-tier rate limit reached. Wait a few seconds and try again.');
+        } else if (response.status === 503) {
+          lastRealError = new Error('Gemini servers are busy right now. Please try again shortly.');
+        } else {
+          lastRealError = new Error(msg);
+        }
+        break;
+      } catch (err: any) {
+        if (err?.name === 'AbortError') {
+          lastRealError = new Error(
+            `Scan timed out (>${Math.round(timeoutMs / 1000)}s). Try cropping closer or checking connection.`
+          );
+        } else {
+          if (
+            err?.message?.includes('API key') ||
+            err?.message?.includes('safety filter')
+          ) {
+            throw err;
+          }
+          lastRealError = err;
+        }
+        break;
       }
     }
   }
 
-  throw lastError || new Error('Could not analyze manga content.');
+  if (emptyCandidate) {
+    return emptyCandidate;
+  }
+
+  throw lastRealError || lastPaidQuotaError || new Error('Could not analyze manga content.');
 }
 
 export async function scanMangaImage(
   base64Image: string,
   mimeType: string = 'image/jpeg',
-  mode: ScanMode = 'fast'
+  mode: ScanMode = 'accurate'
 ): Promise<ExtractedScanData> {
   const modeConfig = SCAN_MODE_CONFIGS[mode];
-  return callGeminiWithFallback(
-    modeConfig.imageModels,
-    [
-      {
-        inlineData: {
-          mimeType,
-          data: base64Image,
-        },
-      },
-      {
-        text: modeConfig.imagePrompt,
-      },
-    ],
-    modeConfig
-  );
+  return callGeminiWithFallback(modeConfig.imageModels, modeConfig.imagePrompt, modeConfig, {
+    imageInput: {
+      base64: base64Image,
+      mimeType,
+    },
+  });
 }
 
 /**
@@ -496,7 +755,7 @@ export async function scanMangaImage(
  */
 export async function scanMangaText(
   text: string,
-  mode: ScanMode = 'fast'
+  mode: ScanMode = 'accurate'
 ): Promise<ExtractedScanData> {
   const modeConfig = SCAN_MODE_CONFIGS[mode];
   const prompt =
@@ -504,11 +763,9 @@ export async function scanMangaText(
     'Return "blurbs" (japanese, full hiragana reading with zero kanji/romaji, natural English translation, concise English literary/cultural notes in hiragana/kanji or "", [0,0,0,0] box) and ALL Kanji words sequentially in "compounds".';
 
   try {
-    return await callGeminiWithFallback(
-      modeConfig.textModels,
-      [{ text: prompt }],
-      modeConfig
-    );
+    return await callGeminiWithFallback(modeConfig.textModels, prompt, modeConfig, {
+      timeoutOverrideMs: mode === 'fast' ? FAST_TEXT_TIMEOUT_MS : undefined,
+    });
   } catch (err: any) {
     if (err?.message?.includes('API key') || err?.message?.includes('safety filter')) {
       throw err;

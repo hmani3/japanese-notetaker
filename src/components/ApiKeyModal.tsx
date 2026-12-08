@@ -92,7 +92,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
           </View>
 
           <Text style={styles.description}>
-            Your key is stored securely in your device storage and is never sent to any intermediary server.
+            Stored locally on device and never sent to any intermediary server. Google One AI Pro subscribers can claim $10/month in Google Cloud credits in Google AI Studio (link billing & key) to automatically unlock Gemini 4 Neon scans. Free-tier keys automatically fall back to Gemini 4 Hydrogen.
           </Text>
 
           <View style={styles.statusRow}>

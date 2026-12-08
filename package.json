@@ -31,7 +31,11 @@
     "web": "expo start --web",
     "build:web": "node scripts/build-web.js",
     "postinstall": "node scripts/patch-expo.js",
-    "lint": "expo lint"
+    "lint": "expo lint",
+    "test": "npm run test:unit",
+    "test:unit": "node scripts/run-unit-tests.js",
+    "test:live-ocr": "node tests/live-ocr-quality.mjs",
+    "test:e2e": "node tests/e2e.web.mjs"
   },
   "private": true
 }

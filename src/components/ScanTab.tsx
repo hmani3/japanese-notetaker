@@ -28,14 +28,11 @@ import {
 const SCAN_SCROLL_KEY = 'scan:main';
 
 const FAST_IMAGE_DIM = 1280;
-const FAST_IMAGE_QUALITY = 0.8;
-const ACCURATE_IMAGE_DIM = 1600;
-const ACCURATE_IMAGE_QUALITY = 0.86;
-
-function getLiveSummaryKey(data: ExtractedScanData | null): string {
-  if (!data) return 'live-empty';
-  return `live-${data.individual.all.slice(0, 6).join('')}-${data.blurbs?.[0]?.japanese.slice(0, 8) || ''}-${data.blurbs?.length || 0}`;
-}
+const FAST_IMAGE_QUALITY = 0.82;
+const ACCURATE_IMAGE_DIM = 2048;
+const ACCURATE_IMAGE_QUALITY = 0.9;
+const DISPLAY_IMAGE_DIM = 1024;
+const DISPLAY_IMAGE_QUALITY = 0.72;
 
 interface PreparedPhoto {
   /** Normalized 0° image URI (file:// on native or data URL on web) for lossless re-rotation */
@@ -89,6 +86,10 @@ async function prepareImageOnWeb(
           return;
         }
 
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, outW, outH);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
         ctx.translate(outW / 2, outH / 2);
         if (normalizedDeg !== 0) {
           ctx.rotate((normalizedDeg * Math.PI) / 180);
@@ -206,7 +207,7 @@ const ScanModeToggle: React.FC<ScanModeToggleProps> = ({
       <Text style={styles.modeDesc}>
         {mode === 'fast'
           ? 'Quick results · lower latency'
-          : 'Higher detail · deeper reading'}
+          : 'Ultra-high detail · max accuracy'}
       </Text>
     </View>
     <View style={styles.modeSwitch}>
@@ -274,11 +275,15 @@ export const ScanTab: React.FC<ScanTabProps> = ({
   setShowSummary,
 }) => {
   const [directText, setDirectText] = useState('');
-  const [scanMode, setScanMode] = useState<ScanMode>('fast');
+  const [scanMode, setScanMode] = useState<ScanMode>('accurate');
   const [pendingPhoto, setPendingPhoto] = useState<PreparedPhoto | null>(null);
   const [failedPhoto, setFailedPhoto] = useState<PreparedPhoto | null>(null);
   const [isAdjustingPhoto, setIsAdjustingPhoto] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [liveScanKey, setLiveScanKey] = useState('live-0');
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const liveScanSeqRef = useRef(0);
+  const isSavingRef = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -305,8 +310,6 @@ export const ScanTab: React.FC<ScanTabProps> = ({
     void saveScanMode(nextMode);
   };
 
-  const liveSummaryKey = getLiveSummaryKey(scanData);
-
   const handleExtracted = (data: ExtractedScanData) => {
     if (
       data.individual.all.length === 0 &&
@@ -316,7 +319,10 @@ export const ScanTab: React.FC<ScanTabProps> = ({
       showAlert('No Content Found', 'No Kanji, compounds, or dialogue detected on this page.');
       return;
     }
-    clearSavedScrollOffset(getLiveSummaryKey(data));
+    liveScanSeqRef.current += 1;
+    const nextKey = `live-${liveScanSeqRef.current}`;
+    clearSavedScrollOffset(nextKey);
+    setLiveScanKey(nextKey);
     setFailedPhoto(null);
     setScanData(data);
     setShowSummary(true);
@@ -377,8 +383,20 @@ export const ScanTab: React.FC<ScanTabProps> = ({
             )
           : photo;
       const data = await scanMangaImage(uploadPhoto.base64, 'image/jpeg', scanMode);
-      data.imageUri = photo.uri;
-      data.imageAspectRatio = photo.aspectRatio;
+      try {
+        const displayPhoto = await prepareImageForScan(
+          photo.baseUri,
+          photo.rotationDeg,
+          photo.baseUri,
+          DISPLAY_IMAGE_DIM,
+          DISPLAY_IMAGE_QUALITY
+        );
+        data.imageUri = displayPhoto.uri || photo.uri;
+        data.imageAspectRatio = displayPhoto.aspectRatio || photo.aspectRatio;
+      } catch {
+        data.imageUri = photo.uri;
+        data.imageAspectRatio = photo.aspectRatio;
+      }
       setIsScanning(false);
       handleExtracted(data);
     } catch (err: any) {
@@ -467,10 +485,12 @@ export const ScanTab: React.FC<ScanTabProps> = ({
   };
 
   const handleSaveToCatalog = async () => {
-    if (!scanData) return;
+    if (!scanData || isSavingRef.current) return;
+    isSavingRef.current = true;
+    setIsSaving(true);
     try {
       const { newKanjiCount, updatedKanjiCount, newCompoundCount } = await recordScanData(scanData);
-      clearSavedScrollOffset(liveSummaryKey);
+      clearSavedScrollOffset(liveScanKey);
       setShowSummary(false);
       setScanData(null);
       onScanRecorded();
@@ -480,6 +500,9 @@ export const ScanTab: React.FC<ScanTabProps> = ({
       );
     } catch (err: any) {
       showAlert('Error', err.message || 'Failed to save.');
+    } finally {
+      isSavingRef.current = false;
+      setIsSaving(false);
     }
   };
 
@@ -489,7 +512,7 @@ export const ScanTab: React.FC<ScanTabProps> = ({
       'Discard this unsaved scan? It has not been saved to your Catalog or History yet.',
       'Discard',
       () => {
-        clearSavedScrollOffset(liveSummaryKey);
+        clearSavedScrollOffset(liveScanKey);
         setShowSummary(false);
         setScanData(null);
       }
@@ -696,12 +719,13 @@ export const ScanTab: React.FC<ScanTabProps> = ({
       </Modal>
 
       <ScanSummaryModal
-        key={liveSummaryKey}
-        persistKey={scanData ? liveSummaryKey : undefined}
+        key={liveScanKey}
+        persistKey={scanData ? liveScanKey : undefined}
         visible={showSummary}
         scanData={scanData}
         onSave={handleSaveToCatalog}
         onCancel={handleDiscardSummary}
+        isSaving={isSaving}
       />
     </ScrollView>
   );

@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "target": "ES2022",
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "ignoreDeprecations": "6.0",
+    "outDir": ".test-dist",
+    "rootDir": ".",
+    "noEmit": false,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "types": ["node"]
+  },
+  "exclude": [],
+  "include": [
+    "src/types.ts",
+    "src/services/**/*.ts",
+    "src/utils/kanaSearch.ts",
+    "src/utils/scrollMemory.ts",
+    "tests/**/*.ts"
+  ]
+}

@@ -20,9 +20,9 @@ const SCAN_MODE_STORAGE_KEY = '@manga_kanji_scan_mode_v1';
 export async function loadScanMode(): Promise<ScanMode> {
   try {
     const raw = await AsyncStorage.getItem(SCAN_MODE_STORAGE_KEY);
-    return raw === 'accurate' ? 'accurate' : 'fast';
+    return raw === 'fast' ? 'fast' : 'accurate';
   } catch {
-    return 'fast';
+    return 'accurate';
   }
 }
 
@@ -113,7 +113,13 @@ export async function loadStats(): Promise<ScanStats> {
     if (!raw) {
       return { totalScans: 0, totalKanjiSeen: 0, uniqueKanjiCount: 0, uniqueCompoundsCount: 0 };
     }
-    return JSON.parse(raw) as ScanStats;
+    const parsed = JSON.parse(raw) as Partial<ScanStats>;
+    return {
+      totalScans: Number(parsed.totalScans) || 0,
+      totalKanjiSeen: Number(parsed.totalKanjiSeen) || 0,
+      uniqueKanjiCount: Number(parsed.uniqueKanjiCount) || 0,
+      uniqueCompoundsCount: Number(parsed.uniqueCompoundsCount) || 0,
+    };
   } catch {
     return { totalScans: 0, totalKanjiSeen: 0, uniqueKanjiCount: 0, uniqueCompoundsCount: 0 };
   }

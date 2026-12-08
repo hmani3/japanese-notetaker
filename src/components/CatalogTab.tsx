@@ -22,6 +22,7 @@ import {
   scheduleRestoreOffset,
   setSavedScrollOffset,
 } from '../utils/scrollMemory';
+import { normalizeJapaneseSearch } from '../utils/kanaSearch';
 
 interface CatalogTabProps {
   isActive?: boolean;
@@ -50,12 +51,13 @@ function filterAndSortKanji(
   let list = [...source];
 
   if (searchQuery.trim()) {
-    const q = searchQuery.trim().toLowerCase();
+    const qRaw = searchQuery.trim().toLowerCase();
+    const qNorm = normalizeJapaneseSearch(searchQuery);
     list = list.filter((item) => {
-      if (item.kanji.includes(q)) return true;
-      if (item.meanings.some((m) => m.toLowerCase().includes(q))) return true;
-      if (item.onyomi.some((o) => o.toLowerCase().includes(q))) return true;
-      if (item.kunyomi.some((k) => k.toLowerCase().includes(q))) return true;
+      if (item.kanji.includes(qRaw)) return true;
+      if (item.meanings.some((m) => m.toLowerCase().includes(qRaw))) return true;
+      if (item.onyomi.some((o) => normalizeJapaneseSearch(o).includes(qNorm))) return true;
+      if (item.kunyomi.some((k) => normalizeJapaneseSearch(k).includes(qNorm))) return true;
       return false;
     });
   }
@@ -251,11 +253,12 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
     let list = Object.values(compoundsCatalog);
 
     if (searchQuery.trim()) {
-      const q = searchQuery.trim().toLowerCase();
+      const qRaw = searchQuery.trim().toLowerCase();
+      const qNorm = normalizeJapaneseSearch(searchQuery);
       list = list.filter((item) => {
-        if (item.compound.includes(q)) return true;
-        if (item.meaning.toLowerCase().includes(q)) return true;
-        if (item.reading.toLowerCase().includes(q)) return true;
+        if (item.compound.includes(qRaw)) return true;
+        if (item.meaning.toLowerCase().includes(qRaw)) return true;
+        if (normalizeJapaneseSearch(item.reading).includes(qNorm)) return true;
         return false;
       });
     }
@@ -305,6 +308,9 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
       async () => {
         await clearAllData();
         clearSavedScrollOffset('catalog');
+        clearSavedScrollOffset('history');
+        clearSavedScrollOffset('live');
+        setSelectedKanji(null);
         setResemblanceOrder([]);
         setSearchQuery('');
         setSortMode('frequency');

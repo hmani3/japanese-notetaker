@@ -34,6 +34,7 @@ interface ScanSummaryModalProps {
   onDelete?: () => void;
   kanjiDetailsMap?: Record<string, KanjiEntry>;
   persistKey?: string;
+  isSaving?: boolean;
 }
 
 type ViewMode = 'individual' | 'compounds' | 'blurbs' | 'page';
@@ -64,6 +65,7 @@ export const ScanSummaryModal: React.FC<ScanSummaryModalProps> = ({
   onDelete,
   kanjiDetailsMap,
   persistKey,
+  isSaving = false,
 }) => {
   const effectivePersistKey = persistKey || (isHistory ? 'history:active' : 'live:active');
   const viewModeStorageKey = `${effectivePersistKey}:viewmode`;
@@ -195,29 +197,40 @@ export const ScanSummaryModal: React.FC<ScanSummaryModalProps> = ({
     });
   };
 
-  const renderBlurbCard = (blurb: DialogueBlurb, idx: number, showDismiss: boolean = false) => (
-    <View style={[styles.blurbCard, showDismiss && { marginBottom: 8 }]}>
-      <View style={styles.blurbHeader}>
-        <Text style={styles.blurbIndexBadge}>
-          {showDismiss ? `Selected Bubble #${idx + 1}` : `Bubble #${idx + 1}`}
-        </Text>
-        {showDismiss ? (
-          <TouchableOpacity onPress={() => setSelectedBlurbIdx(null)} activeOpacity={0.7}>
-            <Text style={styles.dismissBubbleText}>Dismiss</Text>
-          </TouchableOpacity>
+  const renderBlurbCard = (blurb: DialogueBlurb, idx: number, showDismiss: boolean = false) => {
+    const copyId = `blurb:${idx}`;
+    return (
+      <View style={[styles.blurbCard, showDismiss && { marginBottom: 8 }]}>
+        <View style={styles.blurbHeader}>
+          <Text style={styles.blurbIndexBadge}>
+            {showDismiss ? `Selected Bubble #${idx + 1}` : `Bubble #${idx + 1}`}
+          </Text>
+          <View style={styles.blurbHeaderActions}>
+            {blurb.japanese ? (
+              <CopyChip
+                copied={copiedKey === copyId}
+                onPress={() => void copyText(blurb.japanese, copyId)}
+              />
+            ) : null}
+            {showDismiss ? (
+              <TouchableOpacity onPress={() => setSelectedBlurbIdx(null)} activeOpacity={0.7}>
+                <Text style={styles.dismissBubbleText}>Dismiss</Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+        </View>
+        <Text style={styles.blurbJapanese}>{blurb.japanese}</Text>
+        {blurb.reading ? <Text style={styles.blurbReading}>{blurb.reading}</Text> : null}
+        <Text style={styles.blurbTranslation}>{blurb.translation}</Text>
+        {blurb.notes ? (
+          <View style={styles.blurbNotesBox}>
+            <Text style={styles.blurbNotesLabel}>JAPANESE NUANCE & CONTEXT</Text>
+            <Text style={styles.blurbNotesText}>{blurb.notes}</Text>
+          </View>
         ) : null}
       </View>
-      <Text style={styles.blurbJapanese}>{blurb.japanese}</Text>
-      {blurb.reading ? <Text style={styles.blurbReading}>{blurb.reading}</Text> : null}
-      <Text style={styles.blurbTranslation}>{blurb.translation}</Text>
-      {blurb.notes ? (
-        <View style={styles.blurbNotesBox}>
-          <Text style={styles.blurbNotesLabel}>JAPANESE NUANCE & CONTEXT</Text>
-          <Text style={styles.blurbNotesText}>{blurb.notes}</Text>
-        </View>
-      ) : null}
-    </View>
-  );
+    );
+  };
 
   return (
     <Modal
@@ -685,16 +698,24 @@ export const ScanSummaryModal: React.FC<ScanSummaryModalProps> = ({
             </View>
           ) : (
             <View style={styles.footer}>
-              <TouchableOpacity style={styles.discardBtn} onPress={onCancel} activeOpacity={0.7}>
+              <TouchableOpacity
+                style={[styles.discardBtn, isSaving && styles.btnDisabled]}
+                onPress={onCancel}
+                disabled={isSaving}
+                activeOpacity={0.7}
+              >
                 <Text style={styles.discardBtnText}>Discard</Text>
               </TouchableOpacity>
 
               <TouchableOpacity
-                style={styles.saveBtn}
+                style={[styles.saveBtn, isSaving && styles.btnDisabled]}
                 onPress={() => onSave?.()}
+                disabled={isSaving}
                 activeOpacity={0.8}
               >
-                <Text style={styles.saveBtnText}>Save to Catalog & History</Text>
+                <Text style={styles.saveBtnText}>
+                  {isSaving ? 'Saving...' : 'Save to Catalog & History'}
+                </Text>
               </TouchableOpacity>
             </View>
           )}
@@ -839,6 +860,11 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+  },
+  blurbHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
   },
   blurbIndexBadge: {
     fontSize: 10,
@@ -1009,6 +1035,9 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     backgroundColor: '#E05666',
     alignItems: 'center',
+  },
+  btnDisabled: {
+    opacity: 0.5,
   },
   saveBtnText: {
     color: '#FFF',
